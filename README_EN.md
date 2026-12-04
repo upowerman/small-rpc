@@ -342,7 +342,7 @@ Add the starter to your Spring Boot application's `pom.xml` (comes pre-packaged 
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>small-rpc-spring-boot-starter</artifactId>
-    <version>3.0.1</version>
+    <version>3.1.0</version>
 </dependency>
 
 <!-- Production cluster deployment: add distributed registry implementation on demand (choose one) -->
@@ -350,14 +350,14 @@ Add the starter to your Spring Boot application's `pom.xml` (comes pre-packaged 
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-zookeeper</artifactId>
-    <version>3.0.1</version>
+    <version>3.1.0</version>
 </dependency>
 
 <!-- 2. Redis Registry -->
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-redis</artifactId>
-    <version>3.0.1</version>
+    <version>3.1.0</version>
 </dependency>
 ```
 
@@ -420,19 +420,19 @@ The project includes ready-to-run demo modules (`rpc-example-server` and `rpc-ex
 
 2. **Start Provider Instance 1** (Web: 8090, RPC: 7081):
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.1.0.jar \
      --spring.profiles.active=zookeeper --server.port=8090 --small-rpc.provider.rpc2-port=7081
    ```
 
 3. **Start Provider Instance 2** (Web: 8092, RPC: 7082):
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.1.0.jar \
      --spring.profiles.active=zookeeper --server.port=8092 --small-rpc.provider.rpc2-port=7082
    ```
 
 4. **Start Consumer** (Web: 8091):
    ```bash
-   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.1.0.jar \
      --spring.profiles.active=zookeeper --server.port=8091
    ```
 
@@ -514,7 +514,7 @@ The example client enables `rate-limit.qps=50` and `max-in-flight=100` by defaul
    Responses mix `hello world` with `degraded: provider unavailable` (the latter are rate-limited calls rescued by fallback).
 2. **In-flight cap**: to prevent `qps=50` from rejecting requests upstream before they enter `PendingRequests`, disable rate limiting and lower `max-in-flight` (e.g. `20`) via startup flags when restarting the consumer:
    ```bash
-   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.1.0.jar \
      --small-rpc.consumer.governance.rate-limit.enabled=false \
      --small-rpc.consumer.max-in-flight=20
    ```

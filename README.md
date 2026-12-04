@@ -342,7 +342,7 @@ small-rpc:
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>small-rpc-spring-boot-starter</artifactId>
-    <version>3.0.1</version>
+    <version>3.1.0</version>
 </dependency>
 
 <!-- 生产环境集群部署：按需引入分布式注册中心实现（二选一） -->
@@ -350,14 +350,14 @@ small-rpc:
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-zookeeper</artifactId>
-    <version>3.0.1</version>
+    <version>3.1.0</version>
 </dependency>
 
 <!-- 2. Redis 注册中心 -->
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-redis</artifactId>
-    <version>3.0.1</version>
+    <version>3.1.0</version>
 </dependency>
 ```
 
@@ -420,19 +420,19 @@ public class HelloController {
 
 2. **启动提供方实例 1**（Web: 8090, RPC: 7081）：
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.1.0.jar \
      --spring.profiles.active=zookeeper --server.port=8090 --small-rpc.provider.rpc2-port=7081
    ```
 
 3. **启动提供方实例 2**（Web: 8092, RPC: 7082）：
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.1.0.jar \
      --spring.profiles.active=zookeeper --server.port=8092 --small-rpc.provider.rpc2-port=7082
    ```
 
 4. **启动消费方**（Web: 8091）：
    ```bash
-   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.1.0.jar \
      --spring.profiles.active=zookeeper --server.port=8091
    ```
 
@@ -515,7 +515,7 @@ public class HelloController {
    响应中混合 `hello world` 与 `degraded: provider unavailable`（后者即限流拒绝被兜底的调用）。
 2. **在途上限验证**：为避免请求先被 `qps=50` 拦下，演示 CLIENT_BUSY 时请用启动参数临时关闭限流并将 `max-in-flight` 调低（例如 `20`）后重启消费方：
    ```bash
-   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.1.0.jar \
      --small-rpc.consumer.governance.rate-limit.enabled=false \
      --small-rpc.consumer.max-in-flight=20
    ```
