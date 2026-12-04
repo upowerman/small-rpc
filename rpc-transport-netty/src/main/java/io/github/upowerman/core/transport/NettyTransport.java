@@ -30,6 +30,8 @@ public class NettyTransport implements Transport {
     /** 兜底默认单请求超时（毫秒）；调用未显式携带 ATTACH_TIMEOUT 时使用 */
     public static final long DEFAULT_REQUEST_TIMEOUT_MILLIS = 30000L;
 
+    static final int CLIENT_READ_IDLE_SECONDS = RpcConstants.HEARTBEAT_INTERVAL_SECONDS * 3; // 合并后切为 RpcConstants.CLIENT_READ_IDLE_SECONDS
+
     private static final int CONNECT_TIMEOUT_MILLIS = 3000;
 
     private final Serializer serializer;
@@ -86,11 +88,14 @@ public class NettyTransport implements Transport {
             }
             Channel newChannel = doConnect(address);
             channels.put(address, newChannel);
+            if (!newChannel.isActive()) {
+                channels.remove(address, newChannel);
+            }
             return newChannel;
         }
     }
 
-    private Channel doConnect(String address) {
+    private Channel doConnect(final String address) {
         int colon = address.lastIndexOf(':');
         if (colon <= 0 || colon == address.length() - 1) {
             throw new RpcException("invalid endpoint address: " + address);
@@ -109,12 +114,18 @@ public class NettyTransport implements Transport {
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, CONNECT_TIMEOUT_MILLIS)
                 .handler(new ChannelInitializer<SocketChannel>() {
                     @Override
-                    protected void initChannel(SocketChannel ch) {
+                    protected void initChannel(final SocketChannel ch) {
                         ch.pipeline()
-                                .addLast(new IdleStateHandler(0, RpcConstants.HEARTBEAT_INTERVAL_SECONDS, 0))
+                                .addLast(new IdleStateHandler(CLIENT_READ_IDLE_SECONDS,
+                                        RpcConstants.HEARTBEAT_INTERVAL_SECONDS, 0))
                                 .addLast(new FrameDecoder())
                                 .addLast(new FrameEncoder())
-                                .addLast(new ResponseHandler(pending, serializer))
+                                .addLast(new ResponseHandler(pending, serializer, new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        channels.remove(address, ch);
+                                    }
+                                }))
                                 .addLast(new HeartbeatTrigger());
                     }
                 });

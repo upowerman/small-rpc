@@ -14,6 +14,7 @@ import java.net.ServerSocket;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
@@ -37,6 +38,38 @@ public class RpcServerGracefulShutdownTest {
                 Thread.currentThread().interrupt();
             }
             return "done:" + msg;
+        }
+    }
+
+    public interface AsyncSlowService {
+        CompletableFuture<String> slowAsync(String msg);
+    }
+
+    public static class AsyncSlowServiceImpl implements AsyncSlowService {
+        private final CountDownLatch entered;
+
+        public AsyncSlowServiceImpl(CountDownLatch entered) {
+            this.entered = entered;
+        }
+
+        @Override
+        public CompletableFuture<String> slowAsync(final String msg) {
+            final CompletableFuture<String> future = new CompletableFuture<String>();
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    future.complete("async-done:" + msg);
+                }
+            }, "async-slow-test");
+            t.setDaemon(true);
+            t.start();
+            entered.countDown();
+            return future;
         }
     }
 
@@ -77,6 +110,44 @@ public class RpcServerGracefulShutdownTest {
                     + (result.exception() != null ? " / " + result.exception() : ""),
                     result.status() == io.github.upowerman.core.result.Status.SUCCESS);
             assertEquals("done:drain", result.value());
+        } finally {
+            transport.shutdown();
+            server.shutdown();
+        }
+    }
+
+    /** 3.1.0：异步 CompletableFuture 服务在途期间（业务线程已返回，future 尚未完成）发起 shutdown 须排空并成功回包 */
+    @Test
+    public void inFlightAsyncCompletableFutureSurvivesShutdownDrain() throws Exception {
+        int port = freePort();
+        SerializerRegistry serializers = new SerializerRegistry().register(new HessianSerializer());
+        CountDownLatch entered = new CountDownLatch(1);
+        RpcServer server = new RpcServer(port, serializers, 1, 0, 5000L);
+        server.register(AsyncSlowService.class.getName(),
+                new ReflectiveInvoker(AsyncSlowService.class, new AsyncSlowServiceImpl(entered)));
+        server.start();
+        NettyTransport transport = new NettyTransport(new HessianSerializer());
+        try {
+            Map<String, Object> attachments = new HashMap<String, Object>();
+            attachments.put(RpcConstants.ATTACH_ADDRESS, "127.0.0.1:" + port);
+            attachments.put(RpcConstants.ATTACH_TIMEOUT, 5000L);
+            CompletableFuture<io.github.upowerman.core.result.Result> future =
+                    new RemoteInvoker(transport, AsyncSlowService.class).invoke(
+                            new GenericInvocation(AsyncSlowService.class.getName(), "slowAsync",
+                                    new Class<?>[]{String.class}, new Object[]{"drain"},
+                                    attachments));
+
+            // 确认服务端业务线程已执行完 invoke 并返回未完成的 CompletableFuture
+            assertTrue("服务端应在超时前受理异步请求", entered.await(3, TimeUnit.SECONDS));
+            // 给业务线程极短时间彻底退出 run()，验证 inFlight 仍由 ServerHandler 异步回调持有而非线程池 Runnable
+            Thread.sleep(50);
+            server.shutdown();
+
+            io.github.upowerman.core.result.Result result = future.get(5, TimeUnit.SECONDS);
+            assertTrue("异步服务排空后应成功回包，实际状态 " + result.status()
+                    + (result.exception() != null ? " / " + result.exception() : ""),
+                    result.status() == io.github.upowerman.core.result.Status.SUCCESS);
+            assertEquals("async-done:drain", result.value());
         } finally {
             transport.shutdown();
             server.shutdown();

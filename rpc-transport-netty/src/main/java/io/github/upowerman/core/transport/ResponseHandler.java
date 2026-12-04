@@ -21,10 +21,16 @@ class ResponseHandler extends SimpleChannelInboundHandler<Frame> {
 
     private final PendingRequests pending;
     private final Serializer serializer;
+    private final Runnable onInactive;
 
     ResponseHandler(PendingRequests pending, Serializer serializer) {
+        this(pending, serializer, null);
+    }
+
+    ResponseHandler(PendingRequests pending, Serializer serializer, Runnable onInactive) {
         this.pending = pending;
         this.serializer = serializer;
+        this.onInactive = onInactive;
     }
 
     @Override
@@ -60,7 +66,17 @@ class ResponseHandler extends SimpleChannelInboundHandler<Frame> {
     }
 
     @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        pending.failChannel(ctx.channel(), null);
+        if (onInactive != null) {
+            onInactive.run();
+        }
+        super.channelInactive(ctx);
+    }
+
+    @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        pending.failChannel(ctx.channel(), cause);
         ctx.close();
     }
 }

@@ -14,23 +14,29 @@ import io.github.upowerman.core.serialize.Serializer;
 import io.github.upowerman.core.serialize.SerializerRegistry;
 import io.github.upowerman.exception.RpcException;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.util.concurrent.GenericFutureListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * 服务端帧处理器：REQUEST → 业务线程池（反序列化 → Invoker → 序列化）→ RESPONSE；
- * HEARTBEAT 立即回显；未知 type 关连接。业务处理不占用 I/O 线程。
+ * 服务端帧处理器：REQUEST → 业务线程池（反序列化 → Deadline 校验 → 异步 Invoker → 序列化）→ RESPONSE；
+ * HEARTBEAT 立即回显；未知 type 关连接。业务处理不占用 I/O 线程，且真异步执行不阻塞业务线程。
  * <p>
  * 一切失败都以状态码回帧，不抛裸异常：未知 codec / 反序列化失败 / 类型不符 →
- * SERIALIZATION_ERROR，无 provider → SERVICE_NOT_FOUND，Invoker 侧失败按 Result 状态映射。
+ * SERIALIZATION_ERROR，无 provider → SERVICE_NOT_FOUND，排队超时 / Invoker 侧失败按 Result 状态映射。
  */
 public class ServerHandler extends SimpleChannelInboundHandler<Frame> {
 
@@ -39,12 +45,22 @@ public class ServerHandler extends SimpleChannelInboundHandler<Frame> {
     private final SerializerRegistry serializers;
     private final Map<String, Invoker> providers;
     private final Executor businessExecutor;
+    private final AtomicInteger inFlight;
+    private final boolean deadlineCheckEnabled;
 
     public ServerHandler(SerializerRegistry serializers, Map<String, Invoker> providers,
                          Executor businessExecutor) {
+        this(serializers, providers, businessExecutor, null, true);
+    }
+
+    public ServerHandler(SerializerRegistry serializers, Map<String, Invoker> providers,
+                         Executor businessExecutor, AtomicInteger inFlight,
+                         boolean deadlineCheckEnabled) {
         this.serializers = serializers;
         this.providers = providers;
         this.businessExecutor = businessExecutor;
+        this.inFlight = inFlight;
+        this.deadlineCheckEnabled = deadlineCheckEnabled;
     }
 
     @Override
@@ -58,48 +74,163 @@ public class ServerHandler extends SimpleChannelInboundHandler<Frame> {
             return;
         }
         final Channel channel = ctx.channel();
-        businessExecutor.execute(new Runnable() {
+        final long receivedNanos = System.nanoTime();
+        if (inFlight != null) {
+            inFlight.incrementAndGet();
+        }
+        final AtomicBoolean completed = new AtomicBoolean(false);
+        final Runnable markDone = new Runnable() {
             @Override
             public void run() {
-                handleRequest(channel, frame);
+                if (completed.compareAndSet(false, true) && inFlight != null) {
+                    inFlight.decrementAndGet();
+                }
+            }
+        };
+        try {
+            businessExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    handleRequest(channel, frame, receivedNanos, markDone);
+                }
+            });
+        } catch (Throwable t) {
+            markDone.run();
+            throw t;
+        }
+    }
+
+    private void handleRequest(final Channel channel, final Frame frame,
+                               long receivedNanos, final Runnable markDone) {
+        boolean markDoneDelegated = false;
+        try {
+            final Serializer serializer = serializers.find(frame.codec());
+            if (serializer == null) {
+                // codec 是无符号字节：以 & 0xFF 渲染，与 fromCode 的诊断口径一致
+                finishWithWrite(writeError(channel, frame, ProtocolStatus.SERIALIZATION_ERROR,
+                        "unknown codec: " + (frame.codec() & 0xFF), null), markDone);
+                markDoneDelegated = true;
+                return;
+            }
+            RpcRequestBody body;
+            try {
+                // 委托的 Hessian 反序列化忽略 clazz，转型即类型防线（ClassCastException 在此被捕获）
+                body = (RpcRequestBody) serializer.deserialize(frame.body(), RpcRequestBody.class);
+            } catch (Exception e) {
+                finishWithWrite(writeError(channel, frame, ProtocolStatus.SERIALIZATION_ERROR,
+                        "cannot read request body", e), markDone);
+                markDoneDelegated = true;
+                return;
+            }
+            Invoker invoker = providers.get(body.getServiceName());
+            if (invoker == null) {
+                finishWithWrite(writeError(channel, frame, ProtocolStatus.SERVICE_NOT_FOUND,
+                        "no provider for " + body.getServiceName(), null), markDone);
+                markDoneDelegated = true;
+                return;
+            }
+            Invocation invocation;
+            try {
+                invocation = toInvocation(body);
+            } catch (Exception e) {
+                finishWithWrite(writeError(channel, frame, ProtocolStatus.SERVER_ERROR,
+                        "server failed to invoke", e), markDone);
+                markDoneDelegated = true;
+                return;
+            }
+
+            if (deadlineCheckEnabled) {
+                long budget = resolveTimeoutBudget(invocation);
+                if (budget > 0L) {
+                    long queuedMillis = Math.max(0L, (System.nanoTime() - receivedNanos) / 1_000_000L);
+                    if (queuedMillis >= budget) {
+                        finishWithWrite(writeError(channel, frame, ProtocolStatus.SERVER_ERROR,
+                                "server deadline exceeded before execution: queued=" + queuedMillis
+                                        + "ms, budget=" + budget + "ms", null), markDone);
+                        markDoneDelegated = true;
+                        return;
+                    }
+                    invocation.attachments().put(RpcConstants.ATTACH_TIMEOUT, budget - queuedMillis);
+                }
+            }
+
+            CompletableFuture<Result> future;
+            try {
+                future = invoker.invoke(invocation);
+            } catch (Throwable t) {
+                finishWithWrite(writeError(channel, frame, ProtocolStatus.SERVER_ERROR,
+                        "server failed to invoke", t), markDone);
+                markDoneDelegated = true;
+                return;
+            }
+            if (future == null) {
+                finishWithWrite(writeError(channel, frame, ProtocolStatus.SERVER_ERROR,
+                        "server failed to invoke: invoker returned null future", null), markDone);
+                markDoneDelegated = true;
+                return;
+            }
+
+            future.whenComplete((result, error) -> {
+                boolean delegated = false;
+                try {
+                    ChannelFuture writeFuture;
+                    if (error != null) {
+                        Throwable cause = error instanceof CompletionException && error.getCause() != null
+                                ? error.getCause() : error;
+                        writeFuture = writeError(channel, frame, ProtocolStatus.SERVER_ERROR,
+                                "server failed to invoke", cause);
+                    } else if (result == null) {
+                        writeFuture = writeError(channel, frame, ProtocolStatus.SERVER_ERROR,
+                                "server failed to invoke: null result", null);
+                    } else {
+                        writeFuture = writeResult(channel, frame, serializer, result);
+                    }
+                    finishWithWrite(writeFuture, markDone);
+                    delegated = true;
+                } catch (Throwable t) {
+                    logger.warn("server failed to write response (requestId={}): {}",
+                            frame.requestId(), t.toString());
+                } finally {
+                    if (!delegated) {
+                        markDone.run();
+                    }
+                }
+            });
+            markDoneDelegated = true;
+        } finally {
+            if (!markDoneDelegated) {
+                markDone.run();
+            }
+        }
+    }
+
+    private static long resolveTimeoutBudget(Invocation invocation) {
+        Map<String, Object> attachments = invocation.attachments();
+        if (attachments == null) {
+            return 0L;
+        }
+        Object timeout = attachments.get(RpcConstants.ATTACH_TIMEOUT);
+        if (timeout instanceof Number) {
+            long value = ((Number) timeout).longValue();
+            return value > 0L ? value : 0L;
+        }
+        return 0L;
+    }
+
+    private static void finishWithWrite(ChannelFuture writeFuture, final Runnable markDone) {
+        if (writeFuture == null) {
+            markDone.run();
+            return;
+        }
+        writeFuture.addListener(new GenericFutureListener<ChannelFuture>() {
+            @Override
+            public void operationComplete(ChannelFuture future) {
+                markDone.run();
             }
         });
     }
 
-    private void handleRequest(Channel channel, Frame frame) {
-        Serializer serializer = serializers.find(frame.codec());
-        if (serializer == null) {
-            // codec 是无符号字节：以 & 0xFF 渲染，与 fromCode 的诊断口径一致
-            writeError(channel, frame, ProtocolStatus.SERIALIZATION_ERROR,
-                    "unknown codec: " + (frame.codec() & 0xFF), null);
-            return;
-        }
-        RpcRequestBody body;
-        try {
-            // 委托的 Hessian 反序列化忽略 clazz，转型即类型防线（ClassCastException 在此被捕获）
-            body = (RpcRequestBody) serializer.deserialize(frame.body(), RpcRequestBody.class);
-        } catch (Exception e) {
-            writeError(channel, frame, ProtocolStatus.SERIALIZATION_ERROR,
-                    "cannot read request body", e);
-            return;
-        }
-        Invoker invoker = providers.get(body.getServiceName());
-        if (invoker == null) {
-            writeError(channel, frame, ProtocolStatus.SERVICE_NOT_FOUND,
-                    "no provider for " + body.getServiceName(), null);
-            return;
-        }
-        try {
-            Invocation invocation = toInvocation(body);
-            // P1 服务端 Invoker 全部同步完成（ReflectiveInvoker），get() 即取结果
-            Result result = invoker.invoke(invocation).get();
-            writeResult(channel, frame, serializer, result);
-        } catch (Exception e) {
-            writeError(channel, frame, ProtocolStatus.SERVER_ERROR, "server failed to invoke", e);
-        }
-    }
-
-    private void writeResult(Channel channel, Frame frame, Serializer serializer, Result result) {
+    private ChannelFuture writeResult(Channel channel, Frame frame, Serializer serializer, Result result) {
         byte status;
         try {
             status = ProtocolStatus.toCode(result.status());
@@ -115,18 +246,18 @@ public class ServerHandler extends SimpleChannelInboundHandler<Frame> {
             body.setErrorClassName(error == null ? RpcException.class.getName() : error.getClass().getName());
             body.setErrorMessage(error == null ? String.valueOf(result.status()) : error.getMessage());
         }
-        writeBody(channel, frame, serializer, status, body);
+        return writeBody(channel, frame, serializer, status, body);
     }
 
-    private void writeError(Channel channel, Frame frame, byte status, String message, Throwable cause) {
+    private ChannelFuture writeError(Channel channel, Frame frame, byte status, String message, Throwable cause) {
         RpcResponseBody body = new RpcResponseBody();
         body.setErrorClassName(RpcException.class.getName());
         body.setErrorMessage(cause == null ? message : message + ": " + cause);
-        writeBody(channel, frame, serializers.find(frame.codec()), status, body);
+        return writeBody(channel, frame, serializers.find(frame.codec()), status, body);
     }
 
-    private void writeBody(Channel channel, Frame frame, Serializer serializer, byte status,
-                           RpcResponseBody body) {
+    private ChannelFuture writeBody(Channel channel, Frame frame, Serializer serializer, byte status,
+                                    RpcResponseBody body) {
         byte[] bytes;
         try {
             bytes = serializer == null ? new byte[0] : serializer.serialize(body);
@@ -134,20 +265,18 @@ public class ServerHandler extends SimpleChannelInboundHandler<Frame> {
             // 降级回帧对调用方仍可结算，但根因必须留痕——静默吞掉等于让对端每次面对空 body 猜谜
             logger.warn("serialize response body failed (requestId={}): {}",
                     frame.requestId(), e.toString());
-            writeDegradedFrame(channel, frame);
-            return;
+            return writeDegradedFrame(channel, frame);
         }
         if (bytes.length > Frame.MAX_BODY_LENGTH) {
             // encode 侧对称守卫：写出超限 body 会被对端 FrameDecoder 拒帧并关连接，同走降级出口
-            writeDegradedFrame(channel, frame);
-            return;
+            return writeDegradedFrame(channel, frame);
         }
-        channel.writeAndFlush(Frame.response(frame.codec(), status, frame.requestId(), bytes));
+        return channel.writeAndFlush(Frame.response(frame.codec(), status, frame.requestId(), bytes));
     }
 
     /** 结果本体序列化失败或超限 MAX_BODY_LENGTH：降级为空 body 的 SERIALIZATION_ERROR 帧，调用方仍能结算 */
-    private void writeDegradedFrame(Channel channel, Frame frame) {
-        channel.writeAndFlush(Frame.response(frame.codec(), ProtocolStatus.SERIALIZATION_ERROR,
+    private ChannelFuture writeDegradedFrame(Channel channel, Frame frame) {
+        return channel.writeAndFlush(Frame.response(frame.codec(), ProtocolStatus.SERIALIZATION_ERROR,
                 frame.requestId(), new byte[0]));
     }
 
@@ -158,9 +287,12 @@ public class ServerHandler extends SimpleChannelInboundHandler<Frame> {
             types[i] = Class.forName(typeNames[i]);
         }
         Map<String, Object> attachments = body.getAttachments();
+        Map<String, Object> mutableAttachments = attachments == null
+                ? new HashMap<String, Object>()
+                : new HashMap<String, Object>(attachments);
         return new GenericInvocation(body.getServiceName(), body.getMethodName(), types,
                 body.getArguments() == null ? new Object[0] : body.getArguments(),
-                attachments == null ? new HashMap<String, Object>() : attachments);
+                mutableAttachments);
     }
 
     @Override

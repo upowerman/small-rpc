@@ -42,9 +42,9 @@ final class NettyConnection implements Connection {
     @Override
     public CompletableFuture<Result> request(Invocation invocation) {
         long requestId = pending.nextRequestId();
-        final CompletableFuture<Result> future = pending.register(requestId, resolveTimeout(invocation));
+        final CompletableFuture<Result> future = pending.register(requestId, resolveTimeout(invocation), channel);
         if (future.isDone()) {
-            // PendingRequests 触发在途背压上限（CLIENT_BUSY）已本地结算：不序列化、不写出任何字节
+            // PendingRequests 触发在途背压上限（CLIENT_BUSY）或连接已失活（NETWORK_ERROR）已本地结算：不序列化、不写出任何字节
             return future;
         }
 

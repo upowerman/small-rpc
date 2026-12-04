@@ -276,4 +276,75 @@ public class NettyProtocolEndToEndTest {
         assertEquals("no in-flight entries may leak after settled calls",
                 0, pendingRequests().size());
     }
+
+    /** 3.1.0 真实 Netty 断连在途 Fail-Fast：对端突然关闭连接，在途请求应毫秒级以 NETWORK_ERROR 结算且清理死连接引用 */
+    @Test
+    public void peerDisconnectFailsInFlightFastAndRemovesDeadChannelFromPool() throws Exception {
+        int ephemeralPort = freePort();
+        final CountDownLatch received = new CountDownLatch(1);
+        final CompletableFuture<Result> neverCompletes = new CompletableFuture<Result>();
+        Invoker hangingInvoker = new Invoker() {
+            @Override
+            public Class<?> interfaceClass() {
+                return EchoService.class;
+            }
+
+            @Override
+            public CompletableFuture<Result> invoke(Invocation invocation) {
+                received.countDown();
+                return neverCompletes;
+            }
+        };
+        // drainTimeoutMillis=0 模拟服务端异常崩溃/强制断连
+        RpcServer ephemeralServer = new RpcServer(ephemeralPort,
+                new SerializerRegistry().register(HESSIAN), 1, 0, 0L);
+        ephemeralServer.register(EchoService.class.getName(), hangingInvoker);
+        ephemeralServer.start();
+
+        NettyTransport localTransport = new NettyTransport(HESSIAN, 30000L, 1);
+        try {
+            String addr = "127.0.0.1:" + ephemeralPort;
+            Map<String, Object> attachments = new HashMap<String, Object>();
+            attachments.put(RpcConstants.ATTACH_ADDRESS, addr);
+            attachments.put(RpcConstants.ATTACH_TIMEOUT, 30000L);
+
+            long startNanos = System.nanoTime();
+            CompletableFuture<Result> inFlight = new RemoteInvoker(localTransport, EchoService.class)
+                    .invoke(new GenericInvocation(EchoService.class.getName(), "echo",
+                            new Class<?>[]{EchoDTO.class}, new Object[]{new EchoDTO("hang")}, attachments));
+
+            assertTrue("请求应已到达服务端", received.await(3, TimeUnit.SECONDS));
+
+            // 强制关闭服务端（触发 TCP 断连）
+            ephemeralServer.shutdown();
+
+            // 应在远小于 30s 超时的时间内立即 NETWORK_ERROR 结算
+            Result result = inFlight.get(3, TimeUnit.SECONDS);
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertEquals(Status.NETWORK_ERROR, result.status());
+            assertTrue("断连 Fail-Fast 应远快于 30s 超时，实际耗时=" + elapsedMillis + "ms",
+                    elapsedMillis < 5000L);
+
+            // 验证 PendingRequests 已空（容量已释放）且 NettyTransport.channels 已清理死连接引用
+            Field pendingField = NettyTransport.class.getDeclaredField("pending");
+            pendingField.setAccessible(true);
+            PendingRequests localPending = (PendingRequests) pendingField.get(localTransport);
+            assertEquals(0, localPending.size());
+
+            Field channelsField = NettyTransport.class.getDeclaredField("channels");
+            channelsField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            ConcurrentMap<String, Channel> localChannels =
+                    (ConcurrentMap<String, Channel>) channelsField.get(localTransport);
+            // onInactive 在 IO 线程执行，稍微等待其完成清理
+            long deadline = System.currentTimeMillis() + 2000L;
+            while (localChannels.containsKey(addr) && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertTrue("断连后死连接引用必须从 NettyTransport.channels 清理", !localChannels.containsKey(addr));
+        } finally {
+            localTransport.shutdown();
+            ephemeralServer.shutdown();
+        }
+    }
 }

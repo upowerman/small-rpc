@@ -1,6 +1,8 @@
 package io.github.upowerman.core.server;
 
 import io.github.upowerman.core.RpcConstants;
+import io.github.upowerman.core.filter.Filter;
+import io.github.upowerman.core.filter.FilterChain;
 import io.github.upowerman.core.invoker.Invoker;
 import io.github.upowerman.core.protocol.FrameDecoder;
 import io.github.upowerman.core.protocol.FrameEncoder;
@@ -17,9 +19,10 @@ import io.netty.handler.timeout.IdleStateHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -48,11 +51,15 @@ public class RpcServer {
 
     private final int port;
     private final SerializerRegistry serializers;
+    private final Map<String, Invoker> rawProviders = new ConcurrentHashMap<String, Invoker>();
     private final Map<String, Invoker> providers = new ConcurrentHashMap<String, Invoker>();
+    private final List<Filter> providerFilters = new ArrayList<Filter>();
+    private final Object filterLock = new Object();
     private final ExecutorService businessPool;
-    /** 在途业务请求计数：提交 +1、完成 -1；停机排空据此等待 */
+    /** 在途业务请求计数：ServerHandler 接单 +1、响应写回/丢弃终态 -1；停机排空据此等待 */
     private final AtomicInteger inFlight = new AtomicInteger();
     private final long drainTimeoutMillis;
+    private final boolean deadlineCheckEnabled;
 
     private EventLoopGroup boss;
     private EventLoopGroup worker;
@@ -62,20 +69,27 @@ public class RpcServer {
             new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public RpcServer(int port, SerializerRegistry serializers) {
-        this(port, serializers, DEFAULT_BUSINESS_THREADS, 0, DEFAULT_DRAIN_TIMEOUT_MILLIS);
+        this(port, serializers, DEFAULT_BUSINESS_THREADS, 0, DEFAULT_DRAIN_TIMEOUT_MILLIS, true);
     }
 
     public RpcServer(int port, SerializerRegistry serializers,
                      int businessThreads, int businessQueueCapacity) {
-        this(port, serializers, businessThreads, businessQueueCapacity, DEFAULT_DRAIN_TIMEOUT_MILLIS);
+        this(port, serializers, businessThreads, businessQueueCapacity, DEFAULT_DRAIN_TIMEOUT_MILLIS, true);
     }
 
     public RpcServer(int port, SerializerRegistry serializers,
                      int businessThreads, int businessQueueCapacity, long drainTimeoutMillis) {
+        this(port, serializers, businessThreads, businessQueueCapacity, drainTimeoutMillis, true);
+    }
+
+    public RpcServer(int port, SerializerRegistry serializers,
+                     int businessThreads, int businessQueueCapacity, long drainTimeoutMillis,
+                     boolean deadlineCheckEnabled) {
         this.port = port;
         this.serializers = serializers;
         this.businessPool = createBusinessExecutor(businessThreads, businessQueueCapacity);
         this.drainTimeoutMillis = drainTimeoutMillis > 0 ? drainTimeoutMillis : 0L;
+        this.deadlineCheckEnabled = deadlineCheckEnabled;
     }
 
     /** 线程数 &lt;= 1 用单线程池；容量 &gt; 0 有界 + CallerRuns（背压），否则无界 */
@@ -103,8 +117,50 @@ public class RpcServer {
     }
 
     public RpcServer register(String serviceName, Invoker invoker) {
-        providers.put(serviceName, invoker);
+        synchronized (filterLock) {
+            rawProviders.put(serviceName, invoker);
+            providers.put(serviceName, wrapWithFilters(invoker));
+        }
         return this;
+    }
+
+    /** 追加服务端 Filter（按添加顺序外层到内层执行）；无论在 register 前后调用均生效 */
+    public RpcServer addFilter(Filter filter) {
+        if (filter == null) {
+            throw new IllegalArgumentException("filter must not be null");
+        }
+        synchronized (filterLock) {
+            providerFilters.add(filter);
+            rebuildProviders();
+        }
+        return this;
+    }
+
+    /** 替换全部服务端 Filter 列表；传入 null 或空列表清空全部 Filter */
+    public RpcServer setFilters(List<Filter> filters) {
+        synchronized (filterLock) {
+            providerFilters.clear();
+            if (filters != null) {
+                for (Filter filter : filters) {
+                    if (filter == null) {
+                        throw new IllegalArgumentException("filter must not be null");
+                    }
+                    providerFilters.add(filter);
+                }
+            }
+            rebuildProviders();
+        }
+        return this;
+    }
+
+    private Invoker wrapWithFilters(Invoker invoker) {
+        return providerFilters.isEmpty() ? invoker : FilterChain.build(providerFilters, invoker);
+    }
+
+    private void rebuildProviders() {
+        for (Map.Entry<String, Invoker> entry : rawProviders.entrySet()) {
+            providers.put(entry.getKey(), wrapWithFilters(entry.getValue()));
+        }
     }
 
     public void start() throws InterruptedException {
@@ -124,7 +180,8 @@ public class RpcServer {
                                 .addLast(new IdleStateHandler(RpcConstants.SERVER_IDLE_SECONDS, 0, 0))
                                 .addLast(new FrameDecoder())
                                 .addLast(new FrameEncoder())
-                                .addLast(new ServerHandler(serializers, providers, inFlightExecutor()));
+                                .addLast(new ServerHandler(serializers, providers, businessPool,
+                                        inFlight, deadlineCheckEnabled));
                     }
                 })
                 .childOption(ChannelOption.TCP_NODELAY, true)
@@ -175,31 +232,6 @@ public class RpcServer {
             }
         }
         logger.info("rpc2 server shut down");
-    }
-
-    /** 在途计数包装：提交 +1、完成/拒绝 -1，任何路径不泄漏计数 */
-    private Executor inFlightExecutor() {
-        return new Executor() {
-            @Override
-            public void execute(final Runnable command) {
-                inFlight.incrementAndGet();
-                try {
-                    businessPool.execute(new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                command.run();
-                            } finally {
-                                inFlight.decrementAndGet();
-                            }
-                        }
-                    });
-                } catch (Throwable t) {
-                    inFlight.decrementAndGet();
-                    throw t;
-                }
-            }
-        };
     }
 
     private void drainInFlight() {

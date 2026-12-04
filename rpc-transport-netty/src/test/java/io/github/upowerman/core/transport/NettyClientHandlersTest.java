@@ -21,10 +21,12 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.timeout.IdleStateEvent;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -298,6 +300,121 @@ public class NettyClientHandlersTest {
         assertNotNull("write-idle must emit a heartbeat frame", heartbeat);
         assertEquals(Frame.TYPE_HEARTBEAT, heartbeat.type());
         assertEquals(0, heartbeat.body().length);
+        assertTrue("write-idle must keep channel open", channel.isOpen());
         channel.finishAndReleaseAll();
+    }
+
+    @Test
+    public void readIdleEventClosesHalfOpenChannelAndFailsInFlightRequests() throws Exception {
+        PendingRequests pending = new PendingRequests(2);
+        final AtomicInteger inactiveCallbacks = new AtomicInteger();
+        EmbeddedChannel channel = new EmbeddedChannel(
+                new FrameDecoder(),
+                new FrameEncoder(),
+                new ResponseHandler(pending, HESSIAN, new Runnable() {
+                    @Override
+                    public void run() {
+                        inactiveCallbacks.incrementAndGet();
+                    }
+                }),
+                new HeartbeatTrigger());
+
+        CompletableFuture<Result> inFlight = pending.register(pending.nextRequestId(), 30_000, channel);
+        assertFalse(inFlight.isDone());
+
+        // 触发客户端读空闲：HeartbeatTrigger 关连接 → ResponseHandler.channelInactive 触发 failChannel + onInactive
+        channel.pipeline().fireUserEventTriggered(IdleStateEvent.FIRST_READER_IDLE_STATE_EVENT);
+
+        assertFalse("READER_IDLE 必须关闭半开连接", channel.isOpen());
+        assertNull("READER_IDLE 不应发心跳帧", readOutbound(channel));
+        assertEquals(1, inactiveCallbacks.get());
+        assertTrue("在途请求必须随断连立即结算", inFlight.isDone());
+        assertEquals(Status.NETWORK_ERROR, inFlight.get(1, TimeUnit.SECONDS).status());
+        assertEquals(0, pending.size());
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    public void channelInactiveFailsOnlyItsOwnChannelAndReleasesCapacity() throws Exception {
+        PendingRequests pending = new PendingRequests(2);
+        final AtomicInteger inactiveCallbacks = new AtomicInteger();
+        EmbeddedChannel channelA = new EmbeddedChannel(
+                new FrameDecoder(),
+                new FrameEncoder(),
+                new ResponseHandler(pending, HESSIAN, new Runnable() {
+                    @Override
+                    public void run() {
+                        inactiveCallbacks.incrementAndGet();
+                    }
+                }));
+        EmbeddedChannel channelB = responseChannel(pending);
+        try {
+            CompletableFuture<Result> fA = pending.register(pending.nextRequestId(), 30_000, channelA);
+            long idB = pending.nextRequestId();
+            CompletableFuture<Result> fB = pending.register(idB, 30_000, channelB);
+
+            // 容量已满（2/2）
+            assertEquals(Status.CLIENT_BUSY,
+                    pending.register(pending.nextRequestId(), 30_000, channelB).get(1, TimeUnit.SECONDS).status());
+
+            // 关闭 channelA：fA 快速失败且释放 1 个容量，fB 不受影响
+            channelA.close();
+            assertEquals(Status.NETWORK_ERROR, fA.get(1, TimeUnit.SECONDS).status());
+            assertEquals(1, inactiveCallbacks.get());
+            assertFalse("断连 A 不得影响连接 B", fB.isDone());
+            assertEquals(1, pending.size());
+
+            // 释放出的 1 个名额可立即被连接 B 使用
+            long idB2 = pending.nextRequestId();
+            CompletableFuture<Result> fB2 = pending.register(idB2, 30_000, channelB);
+            assertFalse(fB2.isDone());
+            assertEquals(2, pending.size());
+
+            pending.complete(idB, DefaultResult.success("b1"));
+            pending.complete(idB2, DefaultResult.success("b2"));
+            assertEquals(0, pending.size());
+        } finally {
+            channelA.finishAndReleaseAll();
+            channelB.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void exceptionCaughtFailsInFlightWithCauseAndClosesChannel() throws Exception {
+        PendingRequests pending = new PendingRequests(1);
+        final AtomicInteger inactiveCallbacks = new AtomicInteger();
+        EmbeddedChannel channel = new EmbeddedChannel(
+                new FrameDecoder(),
+                new FrameEncoder(),
+                new ResponseHandler(pending, HESSIAN, new Runnable() {
+                    @Override
+                    public void run() {
+                        inactiveCallbacks.incrementAndGet();
+                    }
+                }));
+        EmbeddedChannel other = new EmbeddedChannel();
+        try {
+            CompletableFuture<Result> future = pending.register(pending.nextRequestId(), 30_000, channel);
+            IOException cause = new IOException("connection reset by peer");
+            channel.pipeline().fireExceptionCaught(cause);
+
+            assertFalse("exceptionCaught 必须关闭连接", channel.isOpen());
+            assertEquals(1, inactiveCallbacks.get());
+            Result result = future.get(1, TimeUnit.SECONDS);
+            assertEquals(Status.NETWORK_ERROR, result.status());
+            assertEquals(cause, result.exception().getCause());
+            assertEquals(0, pending.size());
+
+            // 确认 exceptionCaught + channelInactive 不会重复扣减 inFlight
+            long id2 = pending.nextRequestId();
+            CompletableFuture<Result> f2 = pending.register(id2, 30_000, other);
+            assertFalse(f2.isDone());
+            assertEquals(Status.CLIENT_BUSY,
+                    pending.register(pending.nextRequestId(), 30_000, other).get(1, TimeUnit.SECONDS).status());
+            pending.complete(id2, DefaultResult.success("ok"));
+        } finally {
+            channel.finishAndReleaseAll();
+            other.finishAndReleaseAll();
+        }
     }
 }

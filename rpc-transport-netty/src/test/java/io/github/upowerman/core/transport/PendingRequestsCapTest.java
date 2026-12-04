@@ -162,4 +162,107 @@ public class PendingRequestsCapTest {
         assertEquals(1, pending.size());
         pending.complete(nextId, DefaultResult.success("ok"));
     }
+
+    @Test
+    public void failChannelFailsFastAndReleasesInFlightCapacityWithoutDoubleDecrement() throws Exception {
+        PendingRequests pending = new PendingRequests(2);
+        EmbeddedChannel channelA = new EmbeddedChannel();
+        EmbeddedChannel channelB = new EmbeddedChannel();
+        try {
+            long id1 = pending.nextRequestId();
+            long id2 = pending.nextRequestId();
+            CompletableFuture<Result> f1 = pending.register(id1, 30_000, channelA);
+            CompletableFuture<Result> f2 = pending.register(id2, 30_000, channelA);
+            assertEquals(2, pending.size());
+
+            // 满容时第 3 个请求应触发 CLIENT_BUSY
+            CompletableFuture<Result> busy = pending.register(pending.nextRequestId(), 30_000, channelB);
+            assertEquals(Status.CLIENT_BUSY, busy.get(1, TimeUnit.SECONDS).status());
+
+            // 连接 A 断开：在途 2 个请求立刻 NETWORK_ERROR，且释放 2 个 inFlight 名额
+            RuntimeException cause = new RuntimeException("peer reset");
+            int settled = pending.failChannel(channelA, cause);
+            assertEquals(2, settled);
+            assertEquals(0, pending.size());
+            Result r1 = f1.get(1, TimeUnit.SECONDS);
+            Result r2 = f2.get(1, TimeUnit.SECONDS);
+            assertEquals(Status.NETWORK_ERROR, r1.status());
+            assertEquals(Status.NETWORK_ERROR, r2.status());
+            assertEquals(cause, r1.exception().getCause());
+            assertEquals(cause, r2.exception().getCause());
+
+            // 重复 failChannel 不得重复扣减 inFlight
+            assertEquals(0, pending.failChannel(channelA, null));
+
+            // 释放后应可再精确放行 2 个请求，第 3 个再次触发 CLIENT_BUSY（验证无多扣减）
+            long id3 = pending.nextRequestId();
+            long id4 = pending.nextRequestId();
+            CompletableFuture<Result> f3 = pending.register(id3, 30_000, channelB);
+            CompletableFuture<Result> f4 = pending.register(id4, 30_000, channelB);
+            assertFalse(f3.isDone());
+            assertFalse(f4.isDone());
+            CompletableFuture<Result> busyAgain = pending.register(pending.nextRequestId(), 30_000, channelB);
+            assertEquals(Status.CLIENT_BUSY, busyAgain.get(1, TimeUnit.SECONDS).status());
+
+            pending.complete(id3, DefaultResult.success("ok3"));
+            pending.complete(id4, DefaultResult.success("ok4"));
+            assertEquals(0, pending.size());
+        } finally {
+            channelA.finishAndReleaseAll();
+            channelB.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void failChannelADoesNotAffectChannelB() throws Exception {
+        PendingRequests pending = new PendingRequests(4);
+        EmbeddedChannel channelA = new EmbeddedChannel();
+        EmbeddedChannel channelB = new EmbeddedChannel();
+        try {
+            long idA1 = pending.nextRequestId();
+            long idA2 = pending.nextRequestId();
+            long idB1 = pending.nextRequestId();
+            CompletableFuture<Result> fA1 = pending.register(idA1, 30_000, channelA);
+            CompletableFuture<Result> fA2 = pending.register(idA2, 30_000, channelA);
+            CompletableFuture<Result> fB1 = pending.register(idB1, 30_000, channelB);
+
+            assertEquals(2, pending.failChannel(channelA, null));
+            assertEquals(Status.NETWORK_ERROR, fA1.get(1, TimeUnit.SECONDS).status());
+            assertEquals(Status.NETWORK_ERROR, fA2.get(1, TimeUnit.SECONDS).status());
+            assertFalse("连接 A 断开不得影响连接 B 的在途请求", fB1.isDone());
+            assertEquals(1, pending.size());
+
+            pending.complete(idB1, DefaultResult.success("b-ok"));
+            assertEquals("b-ok", fB1.get(1, TimeUnit.SECONDS).value());
+            assertEquals(0, pending.size());
+        } finally {
+            channelA.finishAndReleaseAll();
+            channelB.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void registerOnInactiveChannelFailsFastAndReleasesCapacity() throws Exception {
+        PendingRequests pending = new PendingRequests(1);
+        EmbeddedChannel closedChannel = new EmbeddedChannel();
+        closedChannel.close();
+        EmbeddedChannel activeChannel = new EmbeddedChannel();
+        try {
+            CompletableFuture<Result> f = pending.register(pending.nextRequestId(), 30_000, closedChannel);
+            assertTrue("失活连接注册应立即结算", f.isDone());
+            Result r = f.get(1, TimeUnit.SECONDS);
+            assertEquals(Status.NETWORK_ERROR, r.status());
+            assertTrue(r.exception().getMessage().contains("connection inactive"));
+            assertEquals(0, pending.size());
+
+            // 名额已归还，活跃连接仍可注册
+            long id2 = pending.nextRequestId();
+            CompletableFuture<Result> f2 = pending.register(id2, 30_000, activeChannel);
+            assertFalse(f2.isDone());
+            assertEquals(1, pending.size());
+            pending.complete(id2, DefaultResult.success("ok"));
+        } finally {
+            activeChannel.finishAndReleaseAll();
+        }
+    }
 }
