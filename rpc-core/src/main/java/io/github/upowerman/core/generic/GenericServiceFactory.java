@@ -60,6 +60,24 @@ public final class GenericServiceFactory {
                                         String loadBalanceName, int retries, long timeoutMillis,
                                         CircuitBreakerRule circuitBreakerRule,
                                         RateLimitRule rateLimitRule, int maxConcurrent) {
+        return create(transport, registry, loadBalanceName, retries, timeoutMillis,
+                circuitBreakerRule, rateLimitRule, maxConcurrent, null);
+    }
+
+    /**
+     * 完整配置版（3.1.0）：支持注入自定义消费端 Filter 列表，链路顺序固定为：
+     * {@code Trace → Metrics → [customFilters] → RateLimit → CircuitBreaker → Failover}。
+     *
+     * @param circuitBreakerRule 熔断规则；null = 不挂载熔断 Filter
+     * @param rateLimitRule      速率限流规则；null = 不限速
+     * @param maxConcurrent      每资源并发上限；0 = 不限并发；负值抛 IllegalArgumentException
+     * @param customFilters      自定义 Filter 列表；可为 null 或空
+     */
+    public static GenericService create(Transport transport, Registry registry,
+                                        String loadBalanceName, int retries, long timeoutMillis,
+                                        CircuitBreakerRule circuitBreakerRule,
+                                        RateLimitRule rateLimitRule, int maxConcurrent,
+                                        List<Filter> customFilters) {
         if (maxConcurrent < 0) {
             throw new IllegalArgumentException("max-concurrent must be >= 0: " + maxConcurrent);
         }
@@ -72,6 +90,13 @@ public final class GenericServiceFactory {
         List<Filter> filters = new ArrayList<Filter>();
         filters.add(new TraceFilter());
         filters.add(new MetricsFilter());
+        if (customFilters != null && !customFilters.isEmpty()) {
+            for (Filter customFilter : customFilters) {
+                if (customFilter != null) {
+                    filters.add(customFilter);
+                }
+            }
+        }
         if (rateLimitRule != null || maxConcurrent > 0) {
             RateLimiter limiter = rateLimitRule == null ? null
                     : SpiLoader.of(RateLimiter.class).getDefaultExtension();

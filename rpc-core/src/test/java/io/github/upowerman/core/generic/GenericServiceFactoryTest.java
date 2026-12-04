@@ -1,22 +1,32 @@
 package io.github.upowerman.core.generic;
 
+import io.github.upowerman.core.RpcConstants;
 import io.github.upowerman.core.directory.ServiceInstance;
+import io.github.upowerman.core.filter.Filter;
 import io.github.upowerman.core.governance.CircuitBreakerRule;
 import io.github.upowerman.core.governance.RateLimitRule;
+import io.github.upowerman.core.invocation.Invocation;
+import io.github.upowerman.core.invoker.Invoker;
 import io.github.upowerman.core.provider.ReflectiveInvoker;
 import io.github.upowerman.core.registry.Registry;
 import io.github.upowerman.core.registry.ServiceListener;
+import io.github.upowerman.core.result.Result;
+import io.github.upowerman.core.result.Status;
 import io.github.upowerman.core.transport.InMemoryTransport;
 import io.github.upowerman.exception.RpcException;
 import org.junit.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -196,5 +206,73 @@ public class GenericServiceFactoryTest {
             assertTrue("消息应指向熔断打开: " + expected.getMessage(),
                     expected.getMessage() != null && expected.getMessage().contains("circuit open"));
         }
+    }
+
+    @Test
+    public void genericServiceAppliesCustomFiltersBetweenMetricsAndRateLimit() {
+        final List<String> events = new ArrayList<String>();
+        final AtomicReference<Object> seenTraceId = new AtomicReference<Object>();
+        final AtomicReference<Status> observedStatusOnSecondCall = new AtomicReference<Status>();
+
+        Filter firstCustom = new Filter() {
+            @Override
+            public CompletableFuture<Result> invoke(Invoker next, Invocation invocation) {
+                seenTraceId.set(invocation.attachments().get(RpcConstants.ATTACH_TRACE_ID));
+                events.add("custom1:before");
+                return next.invoke(invocation).thenApply(result -> {
+                    events.add("custom1:after:" + result.status());
+                    observedStatusOnSecondCall.set(result.status());
+                    return result;
+                });
+            }
+        };
+        Filter secondCustom = new Filter() {
+            @Override
+            public CompletableFuture<Result> invoke(Invoker next, Invocation invocation) {
+                events.add("custom2:before");
+                return next.invoke(invocation).thenApply(result -> {
+                    events.add("custom2:after:" + result.status());
+                    return result;
+                });
+            }
+        };
+
+        // 使用独立服务名避免与其他测试的 SPI 令牌桶资源键冲突
+        String svcName = CalcService.class.getName() + ".CustomFilterOrder";
+        InMemoryTransport transport = new InMemoryTransport();
+        transport.register("127.0.0.1:7080",
+                new ReflectiveInvoker(CalcService.class, new CalcServiceImpl()));
+
+        GenericService generic = GenericServiceFactory.create(
+                transport, stubRegistry("127.0.0.1:7080"), "", 0, 1000L,
+                null, new RateLimitRule(1), 0,
+                Arrays.asList(firstCustom, null, secondCustom));
+
+        // 首次调用通过：TraceFilter 已先行注入 traceId，custom1 -> custom2 按序包裹
+        Object value = generic.$invoke(svcName, "add", new String[]{"int", "int"}, new Object[]{3, 4});
+        assertEquals(7, value);
+        assertNotNull("customFilter 应位于 TraceFilter 之后并可见 traceId", seenTraceId.get());
+        assertEquals(Arrays.asList("custom1:before", "custom2:before",
+                "custom2:after:SUCCESS", "custom1:after:SUCCESS"), events);
+
+        // 紧接着第二次调用触发 RateLimitFilter 拒绝：由于 customFilters 在 RateLimitFilter 之前，
+        // customFilters 仍会被执行并观察到 RATE_LIMITED 结果
+        events.clear();
+        try {
+            generic.$invoke(svcName, "add", new String[]{"int", "int"}, new Object[]{3, 4});
+            fail("expected rate limited RpcException");
+        } catch (RpcException expected) {
+            assertTrue(expected.getMessage().contains("rate limited"));
+        }
+        assertEquals(Status.RATE_LIMITED, observedStatusOnSecondCall.get());
+        assertEquals(Arrays.asList("custom1:before", "custom2:before",
+                "custom2:after:RATE_LIMITED", "custom1:after:RATE_LIMITED"), events);
+
+        // 空 customFilters 列表正常通过
+        GenericService emptyCustom = GenericServiceFactory.create(
+                provider(), stubRegistry("127.0.0.1:7080"), "", 0, 1000L,
+                null, null, 0, Collections.<Filter>emptyList());
+        assertEquals(9, emptyCustom.$invoke(CalcService.class.getName(), "add",
+                new String[]{"int", "int"}, new Object[]{4, 5}));
     }
 }

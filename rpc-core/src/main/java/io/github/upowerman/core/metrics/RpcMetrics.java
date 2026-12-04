@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class RpcMetrics {
 
     private static final RpcMetrics INSTANCE = new RpcMetrics();
+    private static final RpcMetrics PROVIDER_INSTANCE = new RpcMetrics();
 
     private final ConcurrentHashMap<String, Counters> counters = new ConcurrentHashMap<String, Counters>();
 
@@ -27,6 +28,16 @@ public final class RpcMetrics {
 
     public static RpcMetrics getInstance() {
         return INSTANCE;
+    }
+
+    /** 消费端指标单例（与 {@link #getInstance()} 等价，保持 100% 向后兼容） */
+    public static RpcMetrics consumer() {
+        return INSTANCE;
+    }
+
+    /** 服务端指标单例（独立于消费端计数与快照） */
+    public static RpcMetrics provider() {
+        return PROVIDER_INSTANCE;
     }
 
     /** 记录一次调用结果；rtNanos 为端到端耗时（由 Filter 计时） */

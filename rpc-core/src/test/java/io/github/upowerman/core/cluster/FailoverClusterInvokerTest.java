@@ -240,4 +240,96 @@ public class FailoverClusterInvokerTest {
         assertEquals("ok", result.value());
         assertEquals(2, count.get());
     }
+
+    @Test
+    public void retriesAvoidPreviouslyFailedNodesAcrossThreeInstances() throws Exception {
+        Queue<Result> script = new ConcurrentLinkedQueue<Result>();
+        script.add(DefaultResult.failure(Status.NETWORK_ERROR));
+        script.add(DefaultResult.failure(Status.SERVER_ERROR));
+        script.add(DefaultResult.success("from-node-3"));
+        AtomicInteger count = new AtomicInteger();
+        List<String> addresses = java.util.Collections.synchronizedList(new ArrayList<String>());
+
+        FailoverClusterInvoker cluster = new FailoverClusterInvoker(
+                dir(new ServiceInstance("127.0.0.1:1"),
+                        new ServiceInstance("127.0.0.1:2"),
+                        new ServiceInstance("127.0.0.1:3")),
+                firstLb(),
+                scriptedInvoker(script, count, addresses),
+                2, 1000);
+
+        Result result = cluster.invoke(invocation()).get(2, TimeUnit.SECONDS);
+
+        assertSame(Status.SUCCESS, result.status());
+        assertEquals("from-node-3", result.value());
+        assertEquals(3, count.get());
+        assertEquals(Arrays.asList("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"), addresses);
+    }
+
+    @Test
+    public void retriesWrapAroundAfterTwoInstancesExhausted() throws Exception {
+        Queue<Result> script = new ConcurrentLinkedQueue<Result>();
+        script.add(DefaultResult.failure(Status.NETWORK_ERROR));
+        script.add(DefaultResult.failure(Status.TIMEOUT));
+        script.add(DefaultResult.success("recovered-on-node-1"));
+        AtomicInteger count = new AtomicInteger();
+        List<String> addresses = java.util.Collections.synchronizedList(new ArrayList<String>());
+
+        FailoverClusterInvoker cluster = new FailoverClusterInvoker(
+                dir(new ServiceInstance("127.0.0.1:1"),
+                        new ServiceInstance("127.0.0.1:2")),
+                firstLb(),
+                scriptedInvoker(script, count, addresses),
+                2, 1000);
+
+        Result result = cluster.invoke(invocation()).get(2, TimeUnit.SECONDS);
+
+        assertSame(Status.SUCCESS, result.status());
+        assertEquals("recovered-on-node-1", result.value());
+        assertEquals(3, count.get());
+        assertEquals(Arrays.asList("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:1"), addresses);
+    }
+
+    @Test
+    public void retriesRefreshDirectoryAndFallbackWhenEmpty() throws Exception {
+        final AtomicInteger listCalls = new AtomicInteger();
+        ServiceDirectory dynamicDir = new ServiceDirectory() {
+            @Override
+            public List<ServiceInstance> list(String service) {
+                int call = listCalls.incrementAndGet();
+                if (call == 1) {
+                    return Arrays.asList(new ServiceInstance("127.0.0.1:1"), new ServiceInstance("127.0.0.1:2"));
+                }
+                if (call == 2) {
+                    // 第二次（第 1 次重试前）目录刷新为空，应回退原实例列表并避开已失败的 :1
+                    return new ArrayList<ServiceInstance>();
+                }
+                // 第三次（第 2 次重试前）目录刷新出新节点 :3，应避开已尝试的 :1 和 :2
+                return Arrays.asList(new ServiceInstance("127.0.0.1:1"),
+                        new ServiceInstance("127.0.0.1:2"),
+                        new ServiceInstance("127.0.0.1:3"));
+            }
+
+            @Override
+            public void subscribe(String service) {
+            }
+        };
+
+        Queue<Result> script = new ConcurrentLinkedQueue<Result>();
+        script.add(DefaultResult.failure(Status.NETWORK_ERROR));
+        script.add(DefaultResult.failure(Status.NETWORK_ERROR));
+        script.add(DefaultResult.success("ok-from-new-node"));
+        AtomicInteger count = new AtomicInteger();
+        List<String> addresses = java.util.Collections.synchronizedList(new ArrayList<String>());
+
+        FailoverClusterInvoker cluster = new FailoverClusterInvoker(
+                dynamicDir, firstLb(), scriptedInvoker(script, count, addresses), 2, 1000);
+
+        Result result = cluster.invoke(invocation()).get(2, TimeUnit.SECONDS);
+
+        assertSame(Status.SUCCESS, result.status());
+        assertEquals("ok-from-new-node", result.value());
+        assertEquals(Arrays.asList("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"), addresses);
+        assertEquals(3, listCalls.get());
+    }
 }

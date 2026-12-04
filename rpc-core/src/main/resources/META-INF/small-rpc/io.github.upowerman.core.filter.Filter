@@ -1,0 +1,4 @@
+trace=io.github.upowerman.core.filter.TraceFilter
+metrics=io.github.upowerman.core.filter.MetricsFilter
+provider-trace=io.github.upowerman.core.filter.ProviderTraceFilter
+provider-metrics=io.github.upowerman.core.filter.ProviderMetricsFilter

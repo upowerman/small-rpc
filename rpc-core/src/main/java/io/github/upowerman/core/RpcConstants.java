@@ -20,6 +20,9 @@ public final class RpcConstants {
     /** 服务端读空闲超时（秒），超过则视为死连接关闭 */
     public static final int SERVER_IDLE_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3;
 
+    /** 客户端读空闲超时（秒），超过则视为半开死连接关闭 */
+    public static final int CLIENT_READ_IDLE_SECONDS = HEARTBEAT_INTERVAL_SECONDS * 3;
+
     private RpcConstants() {
     }
 }

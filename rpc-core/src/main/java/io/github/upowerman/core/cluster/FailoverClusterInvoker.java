@@ -13,9 +13,12 @@ import io.github.upowerman.core.result.Status;
 import io.github.upowerman.core.transport.Futures;
 import io.github.upowerman.exception.RpcException;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -91,8 +94,9 @@ public class FailoverClusterInvoker implements Invoker {
         CompletableFuture<Result> root = new CompletableFuture<Result>();
         long budget = resolveTimeout(invocation);
         long deadline = budget > 0 ? System.currentTimeMillis() + budget : NO_DEADLINE;
+        Set<String> tried = new HashSet<String>();
         try {
-            attempt(invocation, instances, 0, root, deadline);
+            attempt(invocation, instances, tried, 0, root, deadline);
         } catch (Throwable t) {
             // 首次尝试同步阶段的任何异常也保证 root 结算，调用方 get 不悬挂
             root.complete(DefaultResult.failure(Status.NETWORK_ERROR, t));
@@ -101,7 +105,8 @@ public class FailoverClusterInvoker implements Invoker {
     }
 
     private void attempt(final Invocation invocation, final List<ServiceInstance> instances,
-                         final int attempt, final CompletableFuture<Result> root, final long deadline) {
+                         final Set<String> tried, final int attempt,
+                         final CompletableFuture<Result> root, final long deadline) {
         final long remaining;
         if (deadline == NO_DEADLINE) {
             // 显式"不设超时"：0 交给 Futures.withTimeout 表示直通；传输层用自身默认兜底
@@ -116,7 +121,23 @@ public class FailoverClusterInvoker implements Invoker {
             }
         }
 
-        ServiceInstance instance = loadBalancer.select(instances, invocation);
+        // 重试前刷新目录快照；若目录短暂为空则回退上次可用快照
+        List<ServiceInstance> currentInstances = instances;
+        if (attempt > 0) {
+            List<ServiceInstance> refreshed = directory.list(invocation.serviceName());
+            if (refreshed != null && !refreshed.isEmpty()) {
+                currentInstances = refreshed;
+            }
+        }
+        // 优先过滤掉已失败过的节点；全集均尝试过后清空记录回绕重试
+        List<ServiceInstance> candidates = filterUntried(currentInstances, tried);
+        if (candidates.isEmpty()) {
+            tried.clear();
+            candidates = currentInstances;
+        }
+        ServiceInstance instance = loadBalancer.select(candidates, invocation);
+        tried.add(instance.getAddress());
+
         Map<String, Object> attachments = new HashMap<String, Object>(invocation.attachments());
         attachments.put(RpcConstants.ATTACH_ADDRESS, instance.getAddress());
         // 把剩余预算写入本次尝试，供传输层（PendingRequests 兜底超时）使用；不设超时则不加
@@ -127,6 +148,7 @@ public class FailoverClusterInvoker implements Invoker {
                 invocation.methodName(), invocation.parameterTypes(), invocation.arguments(),
                 attachments);
 
+        final List<ServiceInstance> nextFallbackInstances = currentInstances;
         final long timeoutMillis = remaining;
         CompletableFuture<Result> future = Futures.withTimeout(
                 remoteInvoker.invoke(attemptInvocation), timeoutMillis,
@@ -144,7 +166,7 @@ public class FailoverClusterInvoker implements Invoker {
                     result = DefaultResult.failure(Status.NETWORK_ERROR, error);
                 }
                 if (attempt + 1 <= retries && isRetryable(result.status())) {
-                    attempt(invocation, instances, attempt + 1, root, deadline);
+                    attempt(invocation, nextFallbackInstances, tried, attempt + 1, root, deadline);
                 } else {
                     root.complete(result);
                 }
@@ -153,6 +175,19 @@ public class FailoverClusterInvoker implements Invoker {
                 root.complete(DefaultResult.failure(Status.NETWORK_ERROR, t));
             }
         }, RETRY_EXECUTOR);
+    }
+
+    private List<ServiceInstance> filterUntried(List<ServiceInstance> instances, Set<String> tried) {
+        if (tried.isEmpty()) {
+            return instances;
+        }
+        List<ServiceInstance> candidates = new ArrayList<ServiceInstance>(instances.size());
+        for (ServiceInstance inst : instances) {
+            if (!tried.contains(inst.getAddress())) {
+                candidates.add(inst);
+            }
+        }
+        return candidates;
     }
 
     private long resolveTimeout(Invocation invocation) {
