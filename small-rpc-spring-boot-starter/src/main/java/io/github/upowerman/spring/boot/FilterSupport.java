@@ -7,12 +7,13 @@ import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.core.annotation.AnnotationUtils;
 import org.springframework.util.ClassUtils;
 
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * 自定义 {@link Filter} 收集与排序助手：
@@ -38,8 +39,23 @@ final class FilterSupport {
         List<OrderedFilter> collected = new ArrayList<OrderedFilter>();
 
         if (beanFactory != null) {
-            Map<String, Filter> beans = beanFactory.getBeansOfType(Filter.class);
-            for (Filter bean : beans.values()) {
+            // 先在不触发 Bean 实例化的前提下按元数据预筛：
+            // ReferenceBeanPostProcessor 在 registerBeanPostProcessors 阶段创建，若直接 getBeansOfType
+            // 会提前实例化 Side.PROVIDER / 无注解 Filter Bean，导致这些 Bean 跳过 @RpcReference 注入。
+            String[] beanNames = beanFactory.getBeanNamesForType(Filter.class, true, false);
+            for (String beanName : beanNames) {
+                Class<?> rawType = beanFactory.getType(beanName, false);
+                if (rawType != null
+                        && !rawType.isInterface()
+                        && !Modifier.isAbstract(rawType.getModifiers())
+                        && !Proxy.isProxyClass(rawType)) {
+                    RpcFilter preCheck = AnnotationUtils.findAnnotation(
+                            ClassUtils.getUserClass(rawType), RpcFilter.class);
+                    if (preCheck == null || !matchesSide(preCheck.side(), targetSide)) {
+                        continue;
+                    }
+                }
+                Filter bean = beanFactory.getBean(beanName, Filter.class);
                 if (bean == null) {
                     continue;
                 }

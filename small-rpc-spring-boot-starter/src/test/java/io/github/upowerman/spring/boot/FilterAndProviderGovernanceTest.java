@@ -532,6 +532,105 @@ public class FilterAndProviderGovernanceTest {
         }
     }
 
+    // ---- 6. 双端上下文中 @RpcFilter(side = PROVIDER) Bean 注入 @RpcReference 不被提前实例化跳过 ----
+
+    public interface AuditService {
+        String audit(String tag);
+    }
+
+    @RpcService
+    public static class AuditServiceImpl implements AuditService {
+        @Override
+        public String audit(String tag) {
+            return "audited:" + tag;
+        }
+    }
+
+    public interface WorkService {
+        String work(String item);
+    }
+
+    @RpcService
+    public static class WorkServiceImpl implements WorkService {
+        @Override
+        public String work(String item) {
+            return "done:" + item;
+        }
+    }
+
+    @RpcFilter(side = RpcFilter.Side.PROVIDER, order = 5)
+    public static class ProviderAuditFilter implements Filter {
+        @RpcReference(timeout = 5000, retries = 0)
+        private AuditService auditService;
+
+        final List<String> auditResults = new CopyOnWriteArrayList<String>();
+
+        @Override
+        public CompletableFuture<Result> invoke(Invoker next, Invocation invocation) {
+            if (WorkService.class.getName().equals(invocation.serviceName())) {
+                auditResults.add(auditService.audit(String.valueOf(invocation.arguments()[0])));
+            }
+            return next.invoke(invocation);
+        }
+    }
+
+    public static class WorkClientHolder {
+        @RpcReference(timeout = 5000, retries = 0)
+        private WorkService workService;
+
+        public WorkService get() {
+            return workService;
+        }
+    }
+
+    @Configuration
+    @EnableAutoConfiguration
+    static class ProviderFilterWithReferenceApp {
+        @Bean
+        public AuditServiceImpl auditService() {
+            return new AuditServiceImpl();
+        }
+
+        @Bean
+        public WorkServiceImpl workService() {
+            return new WorkServiceImpl();
+        }
+
+        @Bean
+        public ProviderAuditFilter providerAuditFilter() {
+            return new ProviderAuditFilter();
+        }
+
+        @Bean
+        public WorkClientHolder workClientHolder() {
+            return new WorkClientHolder();
+        }
+    }
+
+    @Test
+    public void providerFilterBeanReceivesRpcReferenceInjectionInDualModeContext() throws Exception {
+        int port = freePort();
+        ConfigurableApplicationContext ctx = new SpringApplicationBuilder(ProviderFilterWithReferenceApp.class)
+                .web(WebApplicationType.NONE)
+                .properties(
+                        "small-rpc.provider.rpc2-port=" + port,
+                        "small-rpc.provider.address=127.0.0.1:" + port,
+                        "small-rpc.registry.type=local")
+                .run();
+        try {
+            ProviderAuditFilter filter = ctx.getBean(ProviderAuditFilter.class);
+            assertNotNull("Side.PROVIDER 的 @RpcFilter Bean 不得在 BPP 注册前被提前实例化，其 @RpcReference 字段必须完成注入",
+                    filter.auditService);
+
+            WorkService client = ctx.getBean(WorkClientHolder.class).get();
+            assertEquals("done:task-1", client.work("task-1"));
+            assertEquals("ProviderAuditFilter 内注入的 @RpcReference 应能真实远程调用",
+                    Collections.singletonList("audited:task-1"), filter.auditResults);
+        } finally {
+            ctx.close();
+        }
+    }
+
     // ---- 帮助方法 ----
 
     @SuppressWarnings("unchecked")
