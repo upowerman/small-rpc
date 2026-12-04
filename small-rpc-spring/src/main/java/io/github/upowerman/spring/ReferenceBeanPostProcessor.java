@@ -5,10 +5,16 @@ import io.github.upowerman.core.cluster.FailoverClusterInvoker;
 import io.github.upowerman.core.directory.CachingServiceDirectory;
 import io.github.upowerman.core.directory.ServiceDirectory;
 import io.github.upowerman.core.directory.StaticServiceDirectory;
+import io.github.upowerman.core.filter.CircuitBreakerFilter;
 import io.github.upowerman.core.filter.FallbackFilter;
 import io.github.upowerman.core.filter.Filter;
 import io.github.upowerman.core.filter.MetricsFilter;
+import io.github.upowerman.core.filter.RateLimitFilter;
 import io.github.upowerman.core.filter.TraceFilter;
+import io.github.upowerman.core.governance.CircuitBreaker;
+import io.github.upowerman.core.governance.CircuitBreakerRule;
+import io.github.upowerman.core.governance.RateLimitRule;
+import io.github.upowerman.core.governance.RateLimiter;
 import io.github.upowerman.core.invoker.RemoteInvoker;
 import io.github.upowerman.core.loadbalance.LoadBalancer;
 import io.github.upowerman.core.proxy.RpcProxyFactory;
@@ -20,6 +26,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.BeanFactory;
+import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 import org.springframework.beans.factory.config.InstantiationAwareBeanPostProcessorAdapter;
 import org.springframework.util.ReflectionUtils;
 
@@ -64,11 +71,9 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
     /** fallback 解析用的容器（可为 null：无容器环境/单测直连，fallback 走反射实例化） */
     private final BeanFactory beanFactory;
     /** 熔断规则；null = 关闭（不装配熔断 Filter） */
-    private final io.github.upowerman.core.governance.CircuitBreakerRule circuitBreakerRule;
-    /** 限速规则；null = 关闭速率闸门 */
-    private final io.github.upowerman.core.governance.RateLimitRule rateLimitRule;
-    /** 每资源并发上限；<= 0 = 关闭并发闸门 */
-    private final int maxConcurrent;
+    private final CircuitBreakerRule circuitBreakerRule;
+    /** 消费端进程级共享限流 Filter（速率令牌桶 + 并发信号量）；null = 限流关闭 */
+    private final RateLimitFilter sharedRateLimitFilter;
 
     public ReferenceBeanPostProcessor(Transport transport, Registry registry,
                                       String defaultLoadBalance) {
@@ -91,18 +96,27 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
     public ReferenceBeanPostProcessor(Transport transport, Registry registry,
                                       String defaultLoadBalance, long defaultTimeoutMillis,
                                       int defaultRetries,
-                                      io.github.upowerman.core.governance.CircuitBreakerRule circuitBreakerRule,
-                                      io.github.upowerman.core.governance.RateLimitRule rateLimitRule,
+                                      CircuitBreakerRule circuitBreakerRule,
+                                      RateLimitRule rateLimitRule,
                                       int maxConcurrent, BeanFactory beanFactory) {
+        if (maxConcurrent < 0) {
+            throw new IllegalArgumentException(
+                    "small-rpc.consumer.governance.rate-limit.max-concurrent must be >= 0: " + maxConcurrent);
+        }
         this.transport = transport;
         this.registry = registry;
         this.defaultLoadBalance = defaultLoadBalance;
         this.defaultTimeoutMillis = defaultTimeoutMillis;
         this.defaultRetries = defaultRetries;
         this.circuitBreakerRule = circuitBreakerRule;
-        this.rateLimitRule = rateLimitRule;
-        this.maxConcurrent = maxConcurrent;
         this.beanFactory = beanFactory;
+        if (rateLimitRule != null || maxConcurrent > 0) {
+            RateLimiter limiter = rateLimitRule == null ? null
+                    : SpiLoader.of(RateLimiter.class).getDefaultExtension();
+            this.sharedRateLimitFilter = new RateLimitFilter(limiter, rateLimitRule, maxConcurrent);
+        } else {
+            this.sharedRateLimitFilter = null;
+        }
     }
 
     @Override
@@ -152,15 +166,12 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
         if (fallbackInstance != null) {
             filters.add(new FallbackFilter(fallbackInstance));
         }
-        if (rateLimitRule != null || maxConcurrent > 0) {
-            io.github.upowerman.core.governance.RateLimiter limiter = rateLimitRule == null ? null
-                    : SpiLoader.of(io.github.upowerman.core.governance.RateLimiter.class).getDefaultExtension();
-            filters.add(new io.github.upowerman.core.filter.RateLimitFilter(limiter, rateLimitRule, maxConcurrent));
+        if (sharedRateLimitFilter != null) {
+            filters.add(sharedRateLimitFilter);
         }
         if (circuitBreakerRule != null) {
-            io.github.upowerman.core.governance.CircuitBreaker breaker =
-                    SpiLoader.of(io.github.upowerman.core.governance.CircuitBreaker.class).getDefaultExtension();
-            filters.add(new io.github.upowerman.core.filter.CircuitBreakerFilter(breaker, circuitBreakerRule, timeoutMillis));
+            CircuitBreaker breaker = SpiLoader.of(CircuitBreaker.class).getDefaultExtension();
+            filters.add(new CircuitBreakerFilter(breaker, circuitBreakerRule, timeoutMillis));
         }
         return new RpcProxyFactory(
                 iface, filters, cluster,
@@ -182,7 +193,7 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
         if (beanFactory != null) {
             try {
                 return beanFactory.getBean(fallbackClass);
-            } catch (org.springframework.beans.factory.NoSuchBeanDefinitionException notInContainer) {
+            } catch (NoSuchBeanDefinitionException notInContainer) {
                 // 容器无此类型 → 反射实例化
             }
         }

@@ -44,7 +44,8 @@ public class PendingRequests {
 
     private final ConcurrentMap<Long, CompletableFuture<Result>> pending = new ConcurrentHashMap<Long, CompletableFuture<Result>>();
     private final AtomicLong idGenerator = new AtomicLong();
-    /** 在途请求上限；<= 0 = 不限（兼容旧行为） */
+    private final AtomicInteger inFlight = new AtomicInteger();
+    /** 在途请求上限；0 = 不限（兼容旧行为） */
     private final int maxInFlight;
 
     public PendingRequests() {
@@ -52,6 +53,9 @@ public class PendingRequests {
     }
 
     public PendingRequests(int maxInFlight) {
+        if (maxInFlight < 0) {
+            throw new IllegalArgumentException("max-in-flight must be >= 0: " + maxInFlight);
+        }
         this.maxInFlight = maxInFlight;
     }
 
@@ -70,17 +74,24 @@ public class PendingRequests {
      */
     public CompletableFuture<Result> register(long requestId, long timeoutMillis) {
         final CompletableFuture<Result> future = new CompletableFuture<Result>();
-        if (maxInFlight > 0 && pending.size() >= maxInFlight) {
-            // 客户端在途背压（3.0 治理）：快速失败，不写表、不调度超时任务
+        if (maxInFlight > 0 && !tryReserveInFlight()) {
+            // 客户端在途背压（3.0 治理）：CAS 原子硬上限快速失败，不写表、不调度超时任务
             future.complete(DefaultResult.failure(Status.CLIENT_BUSY,
                     new RpcException("client busy: in-flight requests reached " + maxInFlight)));
             return future;
         }
-        pending.put(requestId, future);
+        CompletableFuture<Result> prev = pending.put(requestId, future);
+        if (maxInFlight > 0 && prev != null) {
+            // 重复 requestId 覆盖时不增加净表项数，退还本次多预占的计数
+            inFlight.decrementAndGet();
+        } else if (maxInFlight == 0 && prev == null) {
+            inFlight.incrementAndGet();
+        }
         if (timeoutMillis > 0) {
             final ScheduledFuture<?> task = TIMEOUT_SCHEDULER.schedule(() -> {
                 CompletableFuture<Result> f = pending.remove(requestId);
                 if (f != null) {
+                    inFlight.decrementAndGet();
                     f.complete(DefaultResult.failure(Status.TIMEOUT,
                             new RpcException("request " + requestId + " timed out after " + timeoutMillis + "ms")));
                 }
@@ -91,16 +102,31 @@ public class PendingRequests {
         return future;
     }
 
+    private boolean tryReserveInFlight() {
+        while (true) {
+            int current = inFlight.get();
+            if (current >= maxInFlight) {
+                return false;
+            }
+            if (inFlight.compareAndSet(current, current + 1)) {
+                return true;
+            }
+        }
+    }
+
     /** 完成请求并移除表项；未知 requestId 静默忽略（响应迟到/请求已超时移除） */
     public void complete(long requestId, Result result) {
         CompletableFuture<Result> future = pending.remove(requestId);
         if (future != null) {
+            inFlight.decrementAndGet();
             future.complete(result);
         }
     }
 
     public void remove(long requestId) {
-        pending.remove(requestId);
+        if (pending.remove(requestId) != null) {
+            inFlight.decrementAndGet();
+        }
     }
 
     public int size() {

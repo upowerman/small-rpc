@@ -41,11 +41,18 @@ public class CircuitBreakerFilter implements Filter {
         }
         final long budget = resolveBudget(invocation);
         final long startNanos = System.nanoTime();
-        return next.invoke(invocation).whenComplete((result, error) -> {
-            boolean success = error == null && result != null && result.status() == Status.SUCCESS;
+        try {
+            return next.invoke(invocation).whenComplete((result, error) -> {
+                boolean success = error == null && result != null && result.status() == Status.SUCCESS;
+                long rtMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+                breaker.onComplete(resource, rule, success, rtMillis, budget);
+            });
+        } catch (Throwable t) {
+            // 下游同步抛出时 future 不存在，不回填 onComplete 会让 HALF_OPEN 探测名额永久滞留
             long rtMillis = (System.nanoTime() - startNanos) / 1_000_000L;
-            breaker.onComplete(resource, rule, success, rtMillis, budget);
-        });
+            breaker.onComplete(resource, rule, false, rtMillis, budget);
+            throw t;
+        }
     }
 
     private long resolveBudget(Invocation invocation) {

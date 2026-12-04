@@ -25,11 +25,14 @@ public class TokenBucketRateLimiter implements RateLimiter {
 
     @Override
     public boolean tryAcquire(String resource, RateLimitRule rule) {
-        Bucket b = buckets.computeIfAbsent(resource, k -> new Bucket(rule.qps()));
+        Bucket b = buckets.computeIfAbsent(resource, k -> new Bucket(rule.qps(), clockMillis.getAsLong()));
         synchronized (b) {
             long now = clockMillis.getAsLong();
-            double elapsed = (now - b.lastRefillMillis) / 1000.0;
-            if (elapsed > 0) {
+            if (now < b.lastRefillMillis) {
+                // 时钟回拨：重置基准时间戳防令牌桶在回拨窗口内冻结（不额外补发令牌）
+                b.lastRefillMillis = now;
+            } else if (now > b.lastRefillMillis) {
+                double elapsed = (now - b.lastRefillMillis) / 1000.0;
                 b.tokens = Math.min(b.capacity, b.tokens + elapsed * b.capacity);
                 b.lastRefillMillis = now;
             }
@@ -46,9 +49,10 @@ public class TokenBucketRateLimiter implements RateLimiter {
         double tokens;
         long lastRefillMillis;
 
-        Bucket(int qps) {
+        Bucket(int qps, long initialMillis) {
             this.capacity = qps;
             this.tokens = qps;                          // 满桶起步，允许 1 秒突发
+            this.lastRefillMillis = initialMillis;
         }
     }
 }

@@ -15,6 +15,8 @@ small-rpc:
   consumer:
     # 3.0 消费端治理（默认全部关闭，此处为演示打开）：
     # 场景 D——熔断打开快速失败与半开自愈；场景 E——限流与在途上限
+    # 注意：RateLimitFilter(qps=50) 在传输层之前；单独验证场景 E 的 CLIENT_BUSY 在途上限时，
+    # 请按 README 场景 E 指引通过启动参数临时关闭限流并调低 max-in-flight。
     max-in-flight: 100
     governance:
       circuit-breaker:

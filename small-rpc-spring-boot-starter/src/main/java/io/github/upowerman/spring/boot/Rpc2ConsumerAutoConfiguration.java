@@ -2,11 +2,14 @@ package io.github.upowerman.spring.boot;
 
 import io.github.upowerman.core.generic.GenericService;
 import io.github.upowerman.core.generic.GenericServiceFactory;
+import io.github.upowerman.core.governance.CircuitBreakerRule;
+import io.github.upowerman.core.governance.RateLimitRule;
+import io.github.upowerman.core.registry.Registry;
 import io.github.upowerman.core.serialize.Serializer;
 import io.github.upowerman.core.spi.SpiLoader;
 import io.github.upowerman.core.transport.NettyTransport;
-import io.github.upowerman.core.registry.Registry;
 import io.github.upowerman.spring.ReferenceBeanPostProcessor;
+import org.springframework.beans.factory.BeanFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -34,9 +37,13 @@ public class Rpc2ConsumerAutoConfiguration {
         Serializer serializer = (serializerName == null || serializerName.trim().isEmpty())
                 ? SpiLoader.of(Serializer.class).getDefaultExtension()
                 : SpiLoader.of(Serializer.class).getExtension(serializerName.trim());
+        int maxInFlight = properties.getConsumer().getMaxInFlight();
+        if (maxInFlight < 0) {
+            throw new IllegalArgumentException(
+                    "small-rpc.consumer.max-in-flight must be >= 0: " + maxInFlight);
+        }
         // small-rpc.consumer.max-in-flight：客户端在途背压上限（0 = 不限）
-        return new NettyTransport(serializer, NettyTransport.DEFAULT_REQUEST_TIMEOUT_MILLIS,
-                properties.getConsumer().getMaxInFlight());
+        return new NettyTransport(serializer, NettyTransport.DEFAULT_REQUEST_TIMEOUT_MILLIS, maxInFlight);
     }
 
     /**
@@ -54,37 +61,66 @@ public class Rpc2ConsumerAutoConfiguration {
     public ReferenceBeanPostProcessor referenceBeanPostProcessor(NettyTransport nettyTransport,
                                                                  Registry rpc2Registry,
                                                                  Rpc2Properties properties,
-                                                                 org.springframework.beans.factory.BeanFactory beanFactory) {
+                                                                 BeanFactory beanFactory) {
         // small-rpc.loadbalance 与 small-rpc.consumer.timeout-ms/retries 在此进入链路：
         // 注解未指定时作为缺省负载均衡扩展名 / 缺省超时与重试；
         // BeanFactory 供 @RpcReference.fallback 优先解析容器 bean；
         // 治理规则在此构建——非法配置启动即失败（大声失败原则）
         Rpc2Properties.Consumer consumer = properties.getConsumer();
-        Rpc2Properties.Governance governance = consumer.getGovernance();
-        io.github.upowerman.core.governance.CircuitBreakerRule circuitBreakerRule = null;
-        Rpc2Properties.Governance.CircuitBreaker cb = governance.getCircuitBreaker();
-        if (cb.isEnabled()) {
-            circuitBreakerRule = new io.github.upowerman.core.governance.CircuitBreakerRule(
-                    cb.getErrorRateThreshold(), cb.getSlowCallRateThreshold(), cb.getSlowRtMs(),
-                    cb.getMinCalls(), cb.getWindowMs(), cb.getOpenMs(), cb.getHalfOpenProbes());
-        }
-        io.github.upowerman.core.governance.RateLimitRule rateLimitRule = null;
-        Rpc2Properties.Governance.RateLimit rl = governance.getRateLimit();
-        if (rl.isEnabled() && rl.getQps() > 0) {
-            rateLimitRule = new io.github.upowerman.core.governance.RateLimitRule(rl.getQps());
-        }
         return new ReferenceBeanPostProcessor(nettyTransport, rpc2Registry, properties.getLoadBalance(),
                 consumer.getTimeoutMs(), consumer.getRetries(),
-                circuitBreakerRule, rateLimitRule, rl.getMaxConcurrent(), beanFactory);
+                resolveCircuitBreakerRule(consumer),
+                resolveRateLimitRule(consumer),
+                resolveMaxConcurrent(consumer),
+                beanFactory);
     }
 
-    /** C7：泛化调用门面——网关/运维场景不引入业务接口 jar 直接按服务名+方法名调用 */
+    /** C7：泛化调用门面——网关/运维场景不引入业务接口 jar 直接按服务名+方法名调用（同步挂载全局治理规则） */
     @Bean
     @ConditionalOnMissingBean(GenericService.class)
     public GenericService smallRpcGenericService(NettyTransport nettyTransport,
                                                  Registry rpc2Registry,
                                                  Rpc2Properties properties) {
+        Rpc2Properties.Consumer consumer = properties.getConsumer();
         return GenericServiceFactory.create(nettyTransport, rpc2Registry, properties.getLoadBalance(),
-                properties.getConsumer().getRetries(), properties.getConsumer().getTimeoutMs());
+                consumer.getRetries(), consumer.getTimeoutMs(),
+                resolveCircuitBreakerRule(consumer),
+                resolveRateLimitRule(consumer),
+                resolveMaxConcurrent(consumer));
+    }
+
+    private static CircuitBreakerRule resolveCircuitBreakerRule(Rpc2Properties.Consumer consumer) {
+        Rpc2Properties.Governance.CircuitBreaker cb = consumer.getGovernance().getCircuitBreaker();
+        if (!cb.isEnabled()) {
+            return null;
+        }
+        return new CircuitBreakerRule(
+                cb.getErrorRateThreshold(), cb.getSlowCallRateThreshold(), cb.getSlowRtMs(),
+                cb.getMinCalls(), cb.getWindowMs(), cb.getOpenMs(), cb.getHalfOpenProbes());
+    }
+
+    private static RateLimitRule resolveRateLimitRule(Rpc2Properties.Consumer consumer) {
+        Rpc2Properties.Governance.RateLimit rl = consumer.getGovernance().getRateLimit();
+        if (!rl.isEnabled()) {
+            return null;
+        }
+        if (rl.getQps() < 0) {
+            throw new IllegalArgumentException(
+                    "small-rpc.consumer.governance.rate-limit.qps must be >= 0: " + rl.getQps());
+        }
+        return rl.getQps() > 0 ? new RateLimitRule(rl.getQps()) : null;
+    }
+
+    private static int resolveMaxConcurrent(Rpc2Properties.Consumer consumer) {
+        Rpc2Properties.Governance.RateLimit rl = consumer.getGovernance().getRateLimit();
+        if (!rl.isEnabled()) {
+            return 0;
+        }
+        if (rl.getMaxConcurrent() < 0) {
+            throw new IllegalArgumentException(
+                    "small-rpc.consumer.governance.rate-limit.max-concurrent must be >= 0: "
+                            + rl.getMaxConcurrent());
+        }
+        return rl.getMaxConcurrent();
     }
 }

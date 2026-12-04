@@ -42,7 +42,7 @@ import java.util.function.Supplier;
  * （真实响应时是 Netty 事件循环线程）跳出，避免在事件循环上重入阻塞的
  * {@code writeAndFlush().sync()}；延续体整体 try/catch，任何 Throwable 都必然结算 root，
  * 调用方（如 RpcProxyFactory 的 get）不会悬挂。
- * 熔断留给 3.0 —— 状态码模型已为其预留决策依据。
+ * 状态码模型同时作为 3.0 熔断器与降级层的观测决策依据。
  */
 public class FailoverClusterInvoker implements Invoker {
 

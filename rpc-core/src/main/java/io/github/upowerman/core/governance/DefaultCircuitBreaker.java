@@ -58,13 +58,14 @@ public class DefaultCircuitBreaker implements CircuitBreaker {
         private SlidingWindow window;
         private volatile int state = CLOSED;
         private volatile long openedAtMillis;
-        private int halfOpenRemaining;                       // 以下三项均由 lock 保护
+        private int halfOpenRemaining;                       // 以下四项均由 lock 保护
+        private int halfOpenInFlight;
         private int halfOpenSuccesses;
         private boolean halfOpenFailed;
 
         BreakerState(CircuitBreakerRule rule) {
             this.rule = rule;
-            this.window = new SlidingWindow(rule.windowMillis(), 1000L, clockMillis);
+            this.window = new SlidingWindow(rule.windowMillis(), CircuitBreakerRule.BUCKET_MILLIS, clockMillis);
         }
 
         boolean tryPass() {
@@ -73,15 +74,21 @@ public class DefaultCircuitBreaker implements CircuitBreaker {
             }
             lock.lock();
             try {
+                // 等锁期间可能已被探测线程恢复为 CLOSED，必须二次检查避免误拒
+                if (state == CLOSED) {
+                    return true;
+                }
                 if (state == OPEN && clockMillis.getAsLong() - openedAtMillis >= rule.openMillis()) {
                     state = HALF_OPEN;
                     halfOpenRemaining = rule.halfOpenProbes();
+                    halfOpenInFlight = 0;
                     halfOpenSuccesses = 0;
                     halfOpenFailed = false;
                 }
                 if (state == HALF_OPEN) {
                     if (halfOpenRemaining > 0) {
                         halfOpenRemaining--;
+                        halfOpenInFlight++;
                         return true;
                     }
                     return false;                            // 名额被占：其余按 OPEN 拒绝
@@ -96,7 +103,9 @@ public class DefaultCircuitBreaker implements CircuitBreaker {
             lock.lock();
             try {
                 if (state == HALF_OPEN) {
-                    completeProbe(success);
+                    boolean slowFailure = rule.slowCallRateThreshold() > 0
+                            && isSlow(rtMillis, timeoutBudgetMillis);
+                    completeProbe(success && !slowFailure);
                     return;
                 }
                 if (state == OPEN) {
@@ -110,23 +119,26 @@ public class DefaultCircuitBreaker implements CircuitBreaker {
         }
 
         /**
-         * 探测记账：任一失败 → 立即回 OPEN 重新计时。
-         * 恢复条件 = 已放行探测全部成功（successes + 剩余名额凑满总名额；
-         * 低流量下首个成功即恢复，与 Sentinel 行为一致，不等待未必到来的流量）。
+         * 探测记账：任一失败（含启用慢调用条件时的慢探测）→ 立即回 OPEN 重新计时；
+         * 必须累积通过 {@code half-open-probes} 个实际在途探测才恢复 CLOSED。
+         * 注：无 token 的两方法 SPI 在并发探测放行期间的极端迟到回调由 OPEN 忽略 +
+         * {@code halfOpenInFlight} 守卫共同兜底。
          */
-        private void completeProbe(boolean success) {
-            if (halfOpenFailed) {
+        private void completeProbe(boolean probeSuccess) {
+            // 无在途探测时的迟到回调直接忽略，防止旧请求污染半开记账
+            if (halfOpenFailed || halfOpenInFlight <= 0) {
                 return;
             }
-            if (!success) {
+            halfOpenInFlight--;
+            if (!probeSuccess) {
                 halfOpenFailed = true;
                 open();
                 return;
             }
             halfOpenSuccesses++;
-            if (halfOpenSuccesses + halfOpenRemaining >= rule.halfOpenProbes()) {
+            if (halfOpenSuccesses >= rule.halfOpenProbes()) {
                 state = CLOSED;
-                window = new SlidingWindow(rule.windowMillis(), 1000L, clockMillis);
+                window = new SlidingWindow(rule.windowMillis(), CircuitBreakerRule.BUCKET_MILLIS, clockMillis);
             }
         }
 

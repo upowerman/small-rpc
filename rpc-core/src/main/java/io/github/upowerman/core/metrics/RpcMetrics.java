@@ -144,7 +144,8 @@ public final class RpcMetrics {
         @Override
         public String toString() {
             return "Stat{" + key + ", total=" + total + ", success=" + success
-                    + ", failure=" + failure + ", avgRt=" + avgRtNanos() + "ns, maxRt=" + maxRtNanos + "ns}";
+                    + ", failure=" + failure + ", avgRt=" + avgRtNanos() + "ns, maxRt=" + maxRtNanos
+                    + "ns, degraded=" + degraded + ", rejections=" + rejections + "}";
         }
     }
 

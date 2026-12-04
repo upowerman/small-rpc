@@ -1,15 +1,27 @@
 package io.github.upowerman.core.transport;
 
+import io.github.upowerman.core.invocation.GenericInvocation;
+import io.github.upowerman.core.invocation.Invocation;
 import io.github.upowerman.core.result.DefaultResult;
 import io.github.upowerman.core.result.Result;
 import io.github.upowerman.core.result.Status;
+import io.github.upowerman.core.serialize.Serializer;
+import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.Test;
 
+import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /** 客户端在途上限：超限 CLIENT_BUSY 快速结算、不占表项、完成后恢复放行 */
 public class PendingRequestsCapTest {
@@ -45,5 +57,109 @@ public class PendingRequestsCapTest {
             pending.register(i, 600_000);
         }
         assertEquals(100, pending.size());                      // 兼容旧行为
+    }
+
+    @Test
+    public void overCapNettyConnectionDoesNotSerializeOrWriteFrame() throws Exception {
+        PendingRequests pending = new PendingRequests(1);
+        long firstId = pending.nextRequestId();
+        pending.register(firstId, 5000);
+
+        EmbeddedChannel channel = new EmbeddedChannel();
+        final AtomicInteger serializeCalls = new AtomicInteger();
+        Serializer countingSerializer = new Serializer() {
+            @Override
+            public byte typeId() {
+                return 1;
+            }
+
+            @Override
+            public byte[] serialize(Object obj) {
+                serializeCalls.incrementAndGet();
+                return new byte[0];
+            }
+
+            @Override
+            public Object deserialize(byte[] bytes, Class<?> clazz) {
+                return null;
+            }
+        };
+        NettyConnection conn = new NettyConnection(channel, pending, countingSerializer, 5000L, "127.0.0.1:7081");
+        Invocation invocation = new GenericInvocation("com.test.EchoService", "echo",
+                new Class<?>[]{String.class}, new Object[]{"hi"}, new HashMap<String, Object>());
+
+        try {
+            CompletableFuture<Result> rejected = conn.request(invocation);
+            assertTrue(rejected.isDone());
+            assertEquals(Status.CLIENT_BUSY, rejected.get(1, TimeUnit.SECONDS).status());
+            assertEquals("超限拒绝不得触发序列化", 0, serializeCalls.get());
+            assertTrue("超限拒绝不得写出任何字节/帧", channel.outboundMessages().isEmpty());
+            assertEquals(1, pending.size());
+        } finally {
+            pending.complete(firstId, DefaultResult.success("ok"));
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void negativeMaxInFlightFailsLoudly() {
+        try {
+            new PendingRequests(-1);
+            fail("maxInFlight=-1 应大声失败");
+        } catch (IllegalArgumentException expected) {
+            // 预期
+        }
+    }
+
+    @Test
+    public void concurrentRegisterEnforcesStrictHardCap() throws Exception {
+        final int cap = 5;
+        final int threads = 16;
+        final PendingRequests pending = new PendingRequests(cap);
+        final CyclicBarrier start = new CyclicBarrier(threads);
+        final CountDownLatch done = new CountDownLatch(threads);
+        final AtomicInteger accepted = new AtomicInteger();
+        final AtomicInteger rejected = new AtomicInteger();
+        final List<Long> acceptedIds = new CopyOnWriteArrayList<Long>();
+
+        for (int i = 0; i < threads; i++) {
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        long id = pending.nextRequestId();
+                        start.await();
+                        CompletableFuture<Result> f = pending.register(id, 60_000);
+                        if (f.isDone()) {
+                            assertEquals(Status.CLIENT_BUSY, f.get(1, TimeUnit.SECONDS).status());
+                            rejected.incrementAndGet();
+                        } else {
+                            acceptedIds.add(id);
+                            accepted.incrementAndGet();
+                        }
+                    } catch (Throwable t) {
+                        throw new AssertionError(t);
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            }).start();
+        }
+
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        assertEquals("CAS 硬上限必须严格放行 cap 个", cap, accepted.get());
+        assertEquals(threads - cap, rejected.get());
+        assertEquals(cap, pending.size());
+
+        for (Long id : acceptedIds) {
+            pending.complete(id, DefaultResult.success("ok"));
+        }
+        assertEquals(0, pending.size());
+
+        long nextId = pending.nextRequestId();
+        CompletableFuture<Result> next = pending.register(nextId, 5000);
+        assertFalse("释放后应恢复放行", next.isDone());
+        assertEquals(1, pending.size());
+        pending.complete(nextId, DefaultResult.success("ok"));
     }
 }

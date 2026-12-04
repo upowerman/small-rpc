@@ -32,6 +32,8 @@ public class CircuitBreakerRuleTest {
         assertThrows("negative slow-rt", () -> new CircuitBreakerRule(0, 0, -1, 0, 1000, 1000, 1));
         assertThrows("negative min-calls", () -> new CircuitBreakerRule(0, 0, 0, -1, 1000, 1000, 1));
         assertThrows("zero window", () -> new CircuitBreakerRule(0, 0, 0, 0, 0, 1000, 1));
+        assertThrows("window < 1000", () -> new CircuitBreakerRule(0, 0, 0, 0, 500, 1000, 1));
+        assertThrows("window not multiple of 1000", () -> new CircuitBreakerRule(0, 0, 0, 0, 1500, 1000, 1));
         assertThrows("zero open-ms", () -> new CircuitBreakerRule(0, 0, 0, 0, 1000, 0, 1));
         assertThrows("zero probes", () -> new CircuitBreakerRule(0, 0, 0, 0, 1000, 1000, 0));
     }

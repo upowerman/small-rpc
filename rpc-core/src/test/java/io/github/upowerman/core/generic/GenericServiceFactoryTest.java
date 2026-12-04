@@ -1,6 +1,8 @@
 package io.github.upowerman.core.generic;
 
 import io.github.upowerman.core.directory.ServiceInstance;
+import io.github.upowerman.core.governance.CircuitBreakerRule;
+import io.github.upowerman.core.governance.RateLimitRule;
 import io.github.upowerman.core.provider.ReflectiveInvoker;
 import io.github.upowerman.core.registry.Registry;
 import io.github.upowerman.core.registry.ServiceListener;
@@ -127,5 +129,72 @@ public class GenericServiceFactoryTest {
         assertEquals(int.class, types[0]);
         assertEquals(long[].class, types[1]);
         assertEquals(String.class, types[2]);
+    }
+
+    public interface GovernanceProbeService {
+        String ping();
+    }
+
+    public static class FlakyProbeService implements GovernanceProbeService {
+        volatile boolean broken;
+
+        @Override
+        public String ping() {
+            if (broken) {
+                throw new IllegalStateException("provider down");
+            }
+            return "pong";
+        }
+    }
+
+    @Test
+    public void genericServiceAppliesRateLimitAndCircuitBreaker() {
+        FlakyProbeService probe = new FlakyProbeService();
+        InMemoryTransport transport = new InMemoryTransport();
+        transport.register("127.0.0.1:7080",
+                new ReflectiveInvoker(GovernanceProbeService.class, probe));
+
+        // 1. 限流（qps=1，不带熔断）：首调成功，立即二调触发 RATE_LIMITED
+        GenericService rateLimitedGeneric = GenericServiceFactory.create(
+                transport, stubRegistry("127.0.0.1:7080"), "", 0, 1000L,
+                null, new RateLimitRule(1), 0);
+        assertEquals("pong", rateLimitedGeneric.$invoke(
+                GovernanceProbeService.class.getName(), "ping", new String[0], new Object[0]));
+        try {
+            rateLimitedGeneric.$invoke(
+                    GovernanceProbeService.class.getName(), "ping", new String[0], new Object[0]);
+            fail("expected rate limited RpcException");
+        } catch (RpcException expected) {
+            assertTrue("消息应指向限流: " + expected.getMessage(),
+                    expected.getMessage() != null && expected.getMessage().contains("rate limited"));
+        }
+
+        // 2. 熔断（minCalls=2，独立测试服务名避免与上面限流测试复用同一个 SPI 资源键）：
+        FlakyProbeService cbProbe = new FlakyProbeService();
+        cbProbe.broken = true;
+        String cbServiceName = GovernanceProbeService.class.getName() + ".CbTarget";
+        transport.register("127.0.0.1:7080",
+                new ReflectiveInvoker(GovernanceProbeService.class, cbProbe));
+        CircuitBreakerRule cbRule = new CircuitBreakerRule(0.5, 0, 0, 2, 10_000, 60_000, 1);
+        GenericService cbGeneric = GenericServiceFactory.create(
+                transport, stubRegistry("127.0.0.1:7080"), "", 0, 1000L,
+                cbRule, null, 0);
+
+        for (int i = 0; i < 2; i++) {
+            try {
+                cbGeneric.$invoke(cbServiceName, "ping", new String[0], new Object[0]);
+                fail("broken provider should fail");
+            } catch (RpcException expected) {
+                // 两次底层失败后跳闸 OPEN
+            }
+        }
+        cbProbe.broken = false;
+        try {
+            cbGeneric.$invoke(cbServiceName, "ping", new String[0], new Object[0]);
+            fail("expected circuit open RpcException");
+        } catch (RpcException expected) {
+            assertTrue("消息应指向熔断打开: " + expected.getMessage(),
+                    expected.getMessage() != null && expected.getMessage().contains("circuit open"));
+        }
     }
 }

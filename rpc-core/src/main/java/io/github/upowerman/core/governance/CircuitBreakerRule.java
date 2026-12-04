@@ -6,6 +6,9 @@ package io.github.upowerman.core.governance;
  */
 public final class CircuitBreakerRule {
 
+    /** 滑动窗口默认桶宽（毫秒）；windowMillis 须为其正整数倍 */
+    public static final long BUCKET_MILLIS = 1000L;
+
     private final double errorRateThreshold;
     private final double slowCallRateThreshold;
     private final long slowRtMillis;
@@ -28,8 +31,9 @@ public final class CircuitBreakerRule {
         if (minCalls < 0) {
             throw new IllegalArgumentException("min-calls must be >= 0: " + minCalls);
         }
-        if (windowMillis <= 0) {
-            throw new IllegalArgumentException("window-ms must be > 0: " + windowMillis);
+        if (windowMillis < BUCKET_MILLIS || windowMillis % BUCKET_MILLIS != 0) {
+            throw new IllegalArgumentException(
+                    "window-ms must be a positive multiple of " + BUCKET_MILLIS + ": " + windowMillis);
         }
         if (openMillis <= 0) {
             throw new IllegalArgumentException("open-ms must be > 0: " + openMillis);

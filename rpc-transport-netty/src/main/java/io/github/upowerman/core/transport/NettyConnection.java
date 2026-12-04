@@ -43,6 +43,10 @@ final class NettyConnection implements Connection {
     public CompletableFuture<Result> request(Invocation invocation) {
         long requestId = pending.nextRequestId();
         final CompletableFuture<Result> future = pending.register(requestId, resolveTimeout(invocation));
+        if (future.isDone()) {
+            // PendingRequests 触发在途背压上限（CLIENT_BUSY）已本地结算：不序列化、不写出任何字节
+            return future;
+        }
 
         byte[] bodyBytes;
         try {

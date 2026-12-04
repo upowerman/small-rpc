@@ -58,4 +58,21 @@ public class TokenBucketRateLimiterTest {
             // 大声失败即预期（0 = 不限速由装配层表达，不进 Rule）
         }
     }
+
+    @Test
+    public void clockRollbackDoesNotFreezeRefill() {
+        now.set(5000);
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(clock);
+        RateLimitRule rule = new RateLimitRule(1);
+        assertTrue(limiter.tryAcquire("r", rule));
+        assertFalse("桶空应拒绝", limiter.tryAcquire("r", rule));
+
+        // 模拟 NTP 时钟回拨至 1000：不白送令牌，但须重设基准时间戳
+        now.set(1000);
+        assertFalse("回拨瞬间不得免费补充令牌", limiter.tryAcquire("r", rule));
+
+        // 推进 1 秒至 2000（仍小于回拨前 5000）：按新基准正常补充 1 个令牌
+        now.set(2000);
+        assertTrue("时钟回拨后不得冻结令牌补充", limiter.tryAcquire("r", rule));
+    }
 }
