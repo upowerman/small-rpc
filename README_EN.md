@@ -14,7 +14,8 @@
 
 **Small-RPC** is a high-performance, lightweight, and extensible Java RPC framework crafted specifically for in-depth understanding of distributed RPC kernel mechanics.
 
-3.0 continues the "see through the RPC kernel" journey on the 2.x microkernel foundation, completing the last missing piece of consumer-side fault-tolerance governance:
+3.0 continues the "see through the RPC kernel" journey on the 2.x microkernel foundation, completing the consumer-side fault-tolerance governance loop; 3.1 further strengthens transport resilience, true async server execution, and dual-side pluggable Filters:
+- **Transport Resilience & Dual-Side Filter Extensions (3.1 new)**: Failover retry exclusion, client disconnect in-flight fail-fast & bidirectional read-idle heartbeat detection, true async server response write-back & queued Deadline awareness, `RpcContext` implicit context & multi-hop MDC propagation, `@RpcFilter` / `Filter` SPI extensibility, and server-side Filter chain (`ProviderTrace` / `ProviderMetrics` / opt-in `ProviderRateLimit`);
 - **Consumer Governance Loop (3.0 new)**: circuit breaker (dual-condition error/slow-call rate state machine), client rate limiting (token bucket + concurrency semaphore), Fallback degradation, in-flight cap fast-fail — all opt-in, off by default;
 - **Microkernel Architecture** (2.x foundation): core abstractions thoroughly decoupled from network transport; `rpc-core` maintains zero dependencies on network protocols or serialization formats;
 - **Self-Developed Industrial SPI** (2.x foundation): default implementation binding, field dependency injection (with circular dependency detection), runtime adaptive dynamic dispatching;
@@ -78,9 +79,23 @@ When the 2.0 rewrite wrapped up, the design document left an explicit hook for f
 | **Failure Aftermath** | Failures surface as RpcException to the caller | **Fallback degradation**: `@RpcReference(fallback=...)` rescue (Dubbo Mock idea) |
 | **Observability** | Call counts and RT (`service#method`) | New cause-attributed rejection counters (circuit-open / rate-limit / concurrent-limit / client-busy) and degradation counter |
 
-The three governance filters sit on the consumer chain (`Trace → Metrics → Fallback → RateLimit → CircuitBreaker → FailoverCluster`), and together with the new SPI extension points (`CircuitBreaker` / `RateLimiter`) uphold the teaching stance that "every mechanism can be read, debugged, and switched off in isolation"; rejection statuses (`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`) continue the 2.x "local status" principle — settled on the consumer only, never on the wire.
+The three governance filters sit on the consumer chain (`Trace → Metrics → [Custom Consumer Filters] → [Fallback] → [RateLimit] → [CircuitBreaker] → FailoverCluster`), and together with the SPI extension points (`CircuitBreaker` / `RateLimiter` / `Filter`) uphold the teaching stance that "every mechanism can be read, debugged, and switched off in isolation"; rejection statuses (`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`) continue the 2.x "local status" principle — settled on the consumer only, never on the wire.
 
-### 6. Checking Out Historical Source Code
+### 6. 3.1: Transport Resilience, True Async Server & Dual-Side Filters
+
+Building on the 3.0 consumer governance loop, 3.1 addresses high-frequency production edge cases and extensibility needs:
+
+| Enhancement | Core Mechanism |
+|---|---|
+| **Failover Retry Exclusion** | `FailoverClusterInvoker` tracks failed instance addresses across retry attempts and refreshes directory snapshots on demand, wrapping around only after all candidates are exhausted so retries are not wasted on a single broken node |
+| **Disconnect Fail-Fast** | `PendingRequests` maintains a per-Channel in-flight index; when a connection drops (`channelInactive` / `exceptionCaught`), all in-flight requests on that channel fail immediately with `NETWORK_ERROR` while atomically cleaning up dead channel references and in-flight permits |
+| **Client Read-Idle Heartbeat Probing** | Client `IdleStateHandler` performs bidirectional idle checks: sends a heartbeat frame after 30s write idle, and closes half-open dead connections after 3× heartbeat interval (90s) without reads (including heartbeat echoes), triggering Fail-Fast |
+| **True Async Server & Deadline Awareness** | `ServerHandler` writes async results via `CompletableFuture.whenComplete` without blocking business threads; requests whose queueing time already exceeds the caller's timeout budget skip business execution (`small-rpc.provider.deadline-check-enabled`, enabled by default), while remaining budget is propagated to provider `RpcContext` |
+| **`RpcContext` & Multi-Hop MDC Propagation** | Thread-local `RpcContext` carries `traceId`, implicit business attachments, and provider remaining deadline (`getRemainingTimeoutMillis()`). Consumer `TraceFilter` resolves `traceId` by priority (`attachments > RpcContext > MDC > UUID`) and clears one-hop attachments; server `ProviderTraceFilter` binds `RpcContext`/`MDC` and strictly restores/removes them in `finally` to prevent thread-pool leakage |
+| **`@RpcFilter` & Provider Filter Chain** | `Filter` is a first-class SPI extension point (with `order()`). Spring Boot auto-discovers `@RpcFilter(side = CONSUMER\|PROVIDER\|BOTH, order = ...)` beans and merges them with SPI extensions configured via `small-rpc.consumer.filters` / `small-rpc.provider.filters` (stably sorted by effective order). Provider chain defaults to `ProviderTraceFilter → ProviderMetricsFilter → [ProviderRateLimitFilter] → [Custom Provider Filters]` |
+| **Provider Metrics & Rate Limiting** | `RpcMetrics.provider()` and `RpcMetrics.consumer()` (alias of `RpcMetrics.getInstance()`) maintain isolated metrics; opt-in provider rate limiting (`small-rpc.provider.governance.rate-limit.*`, off by default) rejects excess traffic with `SERVER_ERROR` and records counts in `RpcMetrics.provider().rejections()` |
+
+### 7. Checking Out Historical Source Code
 
 To explore the full journey from the minimal 1.0 prototype to the 2.0 microkernel and then the 3.0 governance loop, check out the historical Git tags:
 
@@ -139,7 +154,7 @@ The framework adopts a unified SPI extension specification. Extension definition
 | `Registry` | `io.github.upowerman.core.registry.Registry` | `local`, `zookeeper`, `redis` | `local` |
 | `LoadBalancer` | `io.github.upowerman.core.loadbalance.LoadBalancer` | `random`, `roundrobin`, `weightedrandom` | `random` |
 | `Serializer` | `io.github.upowerman.core.serialize.Serializer` | `hessian` (typeId=1), `json` (typeId=2, Jackson) | `hessian` |
-| `Filter` | `io.github.upowerman.core.filter.Filter` | `trace`, `metrics` (wired into the consumer chain) | — |
+| `Filter` | `io.github.upowerman.core.filter.Filter` | `trace`, `metrics`, `provider-trace`, `provider-metrics` (plus `@RpcFilter` beans & `consumer.filters` / `provider.filters` SPI extensions) | — |
 | `CircuitBreaker` | `io.github.upowerman.core.governance.CircuitBreaker` | `default` (sliding window + three-state machine) | `default` |
 | `RateLimiter` | `io.github.upowerman.core.governance.RateLimiter` | `tokenbucket` (token bucket, capacity=qps) | `tokenbucket` |
 
@@ -170,7 +185,37 @@ Object result = genericService.$invoke(
 
 ### Call Metrics
 
-The consumer chain ships with `MetricsFilter`, accumulating total / success / failure / cumulative RT / max RT per `service#method`; the process-level singleton `RpcMetrics.getInstance().snapshot()` returns a monotonic cumulative snapshot (delta over a time window gives QPS). 3.0 governance extensions: the snapshot now exposes `rejections()` (cause-attributed: circuit-open / rate-limit / concurrent-limit / client-busy) and `degraded()` (fallback rescues). Bridging to Micrometer or similar is left to the user based on the snapshot.
+The consumer chain ships with `MetricsFilter` and the provider chain ships with `ProviderMetricsFilter`, accumulating total / success / failure / cumulative RT / max RT per `service#method` into isolated process-level singletons `RpcMetrics.consumer()` (equivalent to `RpcMetrics.getInstance()`) and `RpcMetrics.provider()`. Call `.snapshot()` for monotonic cumulative stats (delta over a time window gives QPS). Snapshots expose `rejections()` (consumer: `circuit-open` / `rate-limit` / `concurrent-limit` / `client-busy`; provider: `rate-limit` / `concurrent-limit`) and `degraded()` (consumer fallback rescues). Bridging to Micrometer or similar is left to the user based on the snapshot.
+
+### Context Propagation & Custom Filters (3.1)
+
+Business code can propagate implicit parameters via `RpcContext` or inspect `traceId` and remaining timeout budget on the provider:
+
+```java
+// Consumer: attach one-hop business context (TraceFilter clears attachments after dispatch while preserving traceId for multi-hop calls)
+RpcContext.getContext()
+        .setTraceId("req-1001")
+        .setAttachment("tenant", "acme");
+helloService.hello("world");
+
+// Provider: ProviderTraceFilter automatically binds RpcContext & SLF4J MDC("traceId") and cleans up on completion
+String traceId = RpcContext.getContext().getTraceId();
+Object tenant = RpcContext.getContext().getAttachment("tenant");
+long remainingMs = RpcContext.getContext().getRemainingTimeoutMillis();
+```
+
+Custom interceptors can be auto-discovered as Spring beans annotated with `@RpcFilter` or enabled by SPI name via `small-rpc.consumer.filters` / `small-rpc.provider.filters` (merged, deduplicated by reference, and stably sorted by effective `order` ascending; non-zero `@RpcFilter.order()` takes precedence over `Filter.order()`):
+
+```java
+@Component
+@RpcFilter(side = RpcFilter.Side.BOTH, order = 10)
+public class AuditLogFilter implements Filter {
+    @Override
+    public CompletableFuture<Result> invoke(Invoker next, Invocation invocation) {
+        return next.invoke(invocation);
+    }
+}
+```
 
 ---
 
@@ -188,9 +233,9 @@ The consumer chain ships with `MetricsFilter`, accumulating total / success / fa
 
 ---
 
-## 🛡️ Consumer Governance (3.0)
+## 🛡️ Consumer & Provider Governance (3.0 / 3.1)
 
-Governance filters sit on the consumer chain in the order `Trace → Metrics → Fallback → RateLimit → CircuitBreaker → FailoverCluster`; backpressure lives in the transport layer. Everything is off by default (opt-in) — zero behavior change on upgrade. Consistent with 2.x "local status" principles: rejections are settled locally on the consumer (`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`) and never travel on the wire.
+Consumer governance filters sit on the consumer chain in the order `Trace → Metrics → [Custom Consumer Filters] → [Fallback] → [RateLimit] → [CircuitBreaker] → FailoverCluster`; backpressure lives in the transport layer. The provider chain executes in the order `ProviderTrace → ProviderMetrics → [ProviderRateLimit] → [Custom Provider Filters]`. Everything is off by default (opt-in) — zero behavior change on upgrade. Consistent with 2.x "local status" principles: consumer rejections are settled locally (`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`) and never travel on the wire; provider rate-limit rejections return `SERVER_ERROR` and record counts in `RpcMetrics.provider().rejections()`.
 
 | Capability | Mechanism | Inspired by |
 |---|---|---|
@@ -493,9 +538,15 @@ The example client enables `rate-limit.qps=50` and `max-in-flight=100` by defaul
 | `small-rpc.provider.business-threads` | `8` | Integer | Server business thread-pool size (request deserialization and reflective execution; Netty IO threads untouched) |
 | `small-rpc.provider.business-queue-capacity` | `0` | Integer | Bounded queue capacity of the business pool; 0 = unbounded. When full, the submitting thread executes the task (CallerRuns backpressure) — no rejections |
 | `small-rpc.provider.shutdown-drain-ms` | `10000` | Long | Graceful-shutdown drain limit (ms): deregister first, then wait for in-flight requests; 0 = close immediately |
+| `small-rpc.provider.deadline-check-enabled` | `true` | Boolean | Provider queued deadline awareness switch (3.1): skip business execution when queue wait already exceeds caller timeout budget |
+| `small-rpc.provider.filters` | `[]` | List<String> | Custom provider `Filter` SPI extension names (merged with `@RpcFilter` beans and sorted by order) |
+| `small-rpc.provider.governance.rate-limit.enabled` | `false` | Boolean | Provider rate limit switch (3.1, opt-in) |
+| `small-rpc.provider.governance.rate-limit.qps` | `0` | Integer | Provider per-resource (`service#method`) token bucket rate (per second); 0 = unlimited |
+| `small-rpc.provider.governance.rate-limit.max-concurrent` | `0` | Integer | Provider per-resource (`service#method`) concurrency cap (semaphore); 0 = unlimited |
 | `small-rpc.consumer.enabled` | `true` | Boolean | Whether to enable service consumer |
 | `small-rpc.consumer.timeout-ms` | `3000` | Long | Global default per-call timeout (deadline budget incl. retries); applies when `@RpcReference.timeout` is unset |
 | `small-rpc.consumer.retries` | `1` | Integer | Global default retry count (extra attempts, 0 = no retry); applies when `@RpcReference.retries` is unset |
+| `small-rpc.consumer.filters` | `[]` | List<String> | Custom consumer `Filter` SPI extension names (mounted after `MetricsFilter` and before `FallbackFilter`) |
 | `small-rpc.serializer` | `hessian` | String | Consumer serializer SPI name: `hessian` / `json`; the server auto-detects by frame codec — no symmetric config needed |
 | `small-rpc.registry.type` | `local` | String | Registry SPI extension name: `local` / `zookeeper` / `redis` |
 | `small-rpc.registry.local.direct-address` | `""` | String | Target Provider address under Local direct mode |
@@ -531,7 +582,7 @@ The example client enables `rate-limit.qps=50` and `max-in-flight=100` by defaul
 
 ## 🔄 End-to-End Invocation Sequence Diagram
 
-### 3.0 Call Flow (with Governance Chain)
+### 3.1 Call Flow (with Dual-Side Filters & Governance Chain)
 
 ```mermaid
 sequenceDiagram
@@ -540,6 +591,7 @@ sequenceDiagram
     participant Proxy as JDK Dynamic Proxy
     participant Trace as TraceFilter
     participant Metrics as MetricsFilter
+    participant CFilter as Custom Consumer Filters
     participant FB as FallbackFilter
     participant RL as RateLimitFilter
     participant CB as CircuitBreakerFilter
@@ -547,34 +599,39 @@ sequenceDiagram
     participant Dir as CachingServiceDirectory
     participant LB as LoadBalancer (SPI)
     participant Client as NettyClientTransport
-    participant Server as RpcServer
+    participant Server as RpcServer (Deadline Check)
+    participant PFilter as Provider Filter Chain
     participant Invoker as ReflectiveInvoker
     participant Svc as @RpcService Bean
 
     App->>Proxy: helloService.hello("p3")
-    Proxy->>Trace: invoke(Invocation)
+    Proxy->>Trace: invoke(Invocation) [propagate traceId & RpcContext attachments]
     Trace->>Metrics: invoke(Invocation)
-    Metrics->>FB: invoke(Invocation)
+    Metrics->>CFilter: invoke(Invocation)
+    CFilter->>FB: invoke(Invocation)
     FB->>RL: invoke(Invocation)
     RL->>CB: invoke(Invocation)
     CB->>CB: tryPass? If OPEN, settle CIRCUIT_OPEN immediately
     CB->>Cluster: invoke(Invocation)
     Cluster->>Dir: list(Invocation) [Read from local read-only snapshot]
     Dir-->>Cluster: List<ServiceInstance>
-    Cluster->>LB: select(invokers, invocation)
+    Cluster->>LB: select(invokers, invocation) [exclude tried instances]
     LB-->>Cluster: Selected RemoteInvoker
     Cluster->>Client: invoke(Invocation)
     Client->>Server: Send custom binary protocol Frame (Magic 0x5352)
-    Server->>Invoker: Decode, validate, and dispatch to business thread
-    Invoker->>Svc: Invoke business method via reflection
-    Svc-->>Invoker: Return business DTO
-    Invoker-->>Server: Result (Status.SUCCESS)
-    Server-->>Client: Write back response Frame
+    Server->>PFilter: Decode, validate, check deadline, dispatch to business thread
+    PFilter->>Invoker: ProviderTrace → ProviderMetrics → [ProviderRateLimit] → [Custom]
+    Invoker->>Svc: Invoke business method (sync or true async Future)
+    Svc-->>Invoker: Return business DTO / CompletableFuture
+    Invoker-->>PFilter: Result (Status.SUCCESS)
+    PFilter-->>Server: Clean RpcContext/MDC + record provider metrics + release permit
+    Server-->>Client: Write back response Frame asynchronously via whenComplete
     Client-->>Cluster: CompletableFuture.completedFuture(Result)
     Cluster-->>CB: Result (feed breaker stats incl. final retry outcome)
     CB-->>RL: Result (release concurrency permit)
     RL-->>FB: Result (invoke fallback if not SUCCESS)
-    FB-->>Metrics: Result (record degraded if rescued)
+    FB-->>CFilter: Result
+    CFilter-->>Metrics: Result (record degraded if rescued)
     Metrics-->>Trace: Result (counters / timing)
     Trace-->>Proxy: Result.value()
     Proxy-->>App: Return HelloDTO

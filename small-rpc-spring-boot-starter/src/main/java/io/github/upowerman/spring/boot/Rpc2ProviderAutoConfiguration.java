@@ -1,11 +1,18 @@
 package io.github.upowerman.spring.boot;
 
 import io.github.upowerman.annotation.RpcService;
+import io.github.upowerman.core.directory.ServiceInstance;
+import io.github.upowerman.core.filter.Filter;
+import io.github.upowerman.core.filter.ProviderMetricsFilter;
+import io.github.upowerman.core.filter.ProviderRateLimitFilter;
+import io.github.upowerman.core.filter.ProviderTraceFilter;
+import io.github.upowerman.core.filter.RpcFilter;
+import io.github.upowerman.core.governance.RateLimitRule;
+import io.github.upowerman.core.governance.RateLimiter;
 import io.github.upowerman.core.provider.ReflectiveInvoker;
+import io.github.upowerman.core.registry.Registry;
 import io.github.upowerman.core.serialize.SerializerRegistry;
 import io.github.upowerman.core.server.RpcServer;
-import io.github.upowerman.core.directory.ServiceInstance;
-import io.github.upowerman.core.registry.Registry;
 import io.github.upowerman.core.spi.SpiLoader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -82,11 +89,16 @@ public class Rpc2ProviderAutoConfiguration {
     public RpcServer rpc2Server(ApplicationContext applicationContext, Rpc2Properties properties,
                                 SerializerRegistry serializerRegistry, Registry registry,
                                 ProviderRegistrationLifecycle lifecycle) throws Exception {
-        int rpc2Port = properties.getProvider().getRpc2Port();
+        Rpc2Properties.Provider provider = properties.getProvider();
+        int rpc2Port = provider.getRpc2Port();
+        // 先校验并收集服务端 Filter 链（非法配置在绑定端口前大声失败，不泄漏监听端口/线程）
+        List<Filter> serverFilters = buildProviderFilters(applicationContext, provider);
         RpcServer server = new RpcServer(rpc2Port, serializerRegistry,
-                properties.getProvider().getBusinessThreads(),
-                properties.getProvider().getBusinessQueueCapacity(),
-                properties.getProvider().getShutdownDrainMs());
+                provider.getBusinessThreads(),
+                provider.getBusinessQueueCapacity(),
+                provider.getShutdownDrainMs(),
+                provider.isDeadlineCheckEnabled());
+        server.setFilters(serverFilters);
         List<Class<?>> registeredInterfaces = new ArrayList<Class<?>>();
         for (Object serviceBean : applicationContext.getBeansWithAnnotation(RpcService.class).values()) {
             Class<?> serviceInterface = resolveServiceInterface(serviceBean);
@@ -99,11 +111,11 @@ public class Rpc2ProviderAutoConfiguration {
         }
         server.start();
 
-        String selfAddress = resolveProviderAddress(properties.getProvider().getAddress(), rpc2Port);
+        String selfAddress = resolveProviderAddress(provider.getAddress(), rpc2Port);
         ServiceInstance instance = new ServiceInstance(selfAddress,
-                properties.getProvider().getWeight(),
+                provider.getWeight(),
                 System.currentTimeMillis(),
-                properties.getProvider().getWarmupMs());
+                provider.getWarmupMs());
         for (Class<?> iface : registeredInterfaces) {
             registry.register(iface.getName(), instance);
             lifecycle.record(iface.getName(), instance);
@@ -112,6 +124,46 @@ public class Rpc2ProviderAutoConfiguration {
         logger.info("rpc2 provider started on port {} (address='{}') with {} services registered to Registry",
                 rpc2Port, selfAddress, registeredInterfaces.size());
         return server;
+    }
+
+    /**
+     * 装配服务端 Filter 链：
+     * {@code ProviderTraceFilter → ProviderMetricsFilter → [ProviderRateLimitFilter] → [Custom Provider Filters]}。
+     */
+    private static List<Filter> buildProviderFilters(ApplicationContext applicationContext,
+                                                     Rpc2Properties.Provider provider) {
+        List<Filter> filters = new ArrayList<Filter>();
+        filters.add(new ProviderTraceFilter());
+        filters.add(new ProviderMetricsFilter());
+        Filter rateLimitFilter = buildProviderRateLimitFilter(provider);
+        if (rateLimitFilter != null) {
+            filters.add(rateLimitFilter);
+        }
+        filters.addAll(FilterSupport.collect(applicationContext, provider.getFilters(), RpcFilter.Side.PROVIDER));
+        return filters;
+    }
+
+    private static Filter buildProviderRateLimitFilter(Rpc2Properties.Provider provider) {
+        Rpc2Properties.Governance.RateLimit rl = provider.getGovernance().getRateLimit();
+        if (!rl.isEnabled()) {
+            return null;
+        }
+        if (rl.getQps() < 0) {
+            throw new IllegalArgumentException(
+                    "small-rpc.provider.governance.rate-limit.qps must be >= 0: " + rl.getQps());
+        }
+        if (rl.getMaxConcurrent() < 0) {
+            throw new IllegalArgumentException(
+                    "small-rpc.provider.governance.rate-limit.max-concurrent must be >= 0: "
+                            + rl.getMaxConcurrent());
+        }
+        RateLimitRule rule = rl.getQps() > 0 ? new RateLimitRule(rl.getQps()) : null;
+        int maxConcurrent = rl.getMaxConcurrent();
+        if (rule == null && maxConcurrent == 0) {
+            return null;
+        }
+        RateLimiter limiter = rule == null ? null : SpiLoader.of(RateLimiter.class).getDefaultExtension();
+        return new ProviderRateLimitFilter(limiter, rule, maxConcurrent);
     }
 
     private static String resolveProviderAddress(String configuredAddress, int port) {

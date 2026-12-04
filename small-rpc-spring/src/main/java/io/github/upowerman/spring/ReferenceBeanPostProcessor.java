@@ -32,6 +32,7 @@ import org.springframework.util.ReflectionUtils;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -74,6 +75,8 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
     private final CircuitBreakerRule circuitBreakerRule;
     /** 消费端进程级共享限流 Filter（速率令牌桶 + 并发信号量）；null = 限流关闭 */
     private final RateLimitFilter sharedRateLimitFilter;
+    /** 消费端自定义 Filter 列表（已排序），挂载于 MetricsFilter 之后、FallbackFilter 之前 */
+    private final List<Filter> customConsumerFilters;
 
     public ReferenceBeanPostProcessor(Transport transport, Registry registry,
                                       String defaultLoadBalance) {
@@ -99,6 +102,18 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
                                       CircuitBreakerRule circuitBreakerRule,
                                       RateLimitRule rateLimitRule,
                                       int maxConcurrent, BeanFactory beanFactory) {
+        this(transport, registry, defaultLoadBalance, defaultTimeoutMillis, defaultRetries,
+                circuitBreakerRule, rateLimitRule, maxConcurrent, beanFactory,
+                Collections.<Filter>emptyList());
+    }
+
+    public ReferenceBeanPostProcessor(Transport transport, Registry registry,
+                                      String defaultLoadBalance, long defaultTimeoutMillis,
+                                      int defaultRetries,
+                                      CircuitBreakerRule circuitBreakerRule,
+                                      RateLimitRule rateLimitRule,
+                                      int maxConcurrent, BeanFactory beanFactory,
+                                      List<Filter> customConsumerFilters) {
         if (maxConcurrent < 0) {
             throw new IllegalArgumentException(
                     "small-rpc.consumer.governance.rate-limit.max-concurrent must be >= 0: " + maxConcurrent);
@@ -116,6 +131,17 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
             this.sharedRateLimitFilter = new RateLimitFilter(limiter, rateLimitRule, maxConcurrent);
         } else {
             this.sharedRateLimitFilter = null;
+        }
+        if (customConsumerFilters == null || customConsumerFilters.isEmpty()) {
+            this.customConsumerFilters = Collections.emptyList();
+        } else {
+            List<Filter> copied = new ArrayList<Filter>(customConsumerFilters.size());
+            for (Filter filter : customConsumerFilters) {
+                if (filter != null) {
+                    copied.add(filter);
+                }
+            }
+            this.customConsumerFilters = Collections.unmodifiableList(copied);
         }
     }
 
@@ -157,11 +183,14 @@ public class ReferenceBeanPostProcessor extends InstantiationAwareBeanPostProces
         FailoverClusterInvoker cluster = new FailoverClusterInvoker(
                 directory, loadBalancer, remoteInvoker, retries, timeoutMillis);
         // 链序：Trace（traceId 先落 attachments）→ Metrics（计时含 Cluster 重试全程）
-        // → Fallback（包住全部下游失败，治理拒绝也由它兜底）
+        // → [Custom Consumer Filters] → Fallback（包住全部下游失败，治理拒绝也由它兜底）
         // → RateLimit（先守自身水位）→ CircuitBreaker（再看下游健康，紧贴 Cluster）
         List<Filter> filters = new ArrayList<Filter>();
         filters.add(new TraceFilter());
         filters.add(new MetricsFilter());
+        if (!customConsumerFilters.isEmpty()) {
+            filters.addAll(customConsumerFilters);
+        }
         Object fallbackInstance = resolveFallback(iface, reference.fallback(), beanFactory);
         if (fallbackInstance != null) {
             filters.add(new FallbackFilter(fallbackInstance));

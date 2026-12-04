@@ -14,7 +14,8 @@
 
 **Small-RPC** 是一款专为深入理解分布式 RPC 内核原理而设计的高性能、轻量级、高度可扩展的 Java RPC 框架。
 
-3.0 延续「透视 RPC 内核」的路线，在 2.x 微内核基座之上补齐了消费端容错治理的最后一块拼图：
+3.0 延续「透视 RPC 内核」的路线，在 2.x 微内核基座之上补齐了消费端容错治理闭环；3.1 进一步补强传输健壮性、服务端真异步与双端可插拔 Filter 体系：
+- **传输健壮性与双端扩展（3.1 新增）**：Failover 避重重试、客户端断线在途 Fail-Fast 与读空闲半开探活、服务端真异步回写与排队 Deadline 感知、`RpcContext` 隐式上下文与 MDC 多跳透传、`@RpcFilter` / `Filter` SPI 扩展以及服务端 Filter 链（`ProviderTrace` / `ProviderMetrics` / opt-in `ProviderRateLimit`）；
 - **消费端治理闭环（3.0 新增）**：熔断（错误率/慢调用双条件三态状态机）、客户端限流（令牌桶+并发信号量）、降级 Fallback、在途上限快速失败——全部 opt-in，默认关闭；
 - **微内核架构**（2.x 基座）：核心抽象与网络传输彻底解耦，核心层 `rpc-core` 达成对网络协议与序列化的零依赖；
 - **自研工业级 SPI**（2.x 基座）：支持默认实现绑定、依赖注入（内置环检测）、运行时自适应动态分发；
@@ -78,9 +79,23 @@ Small-RPC 诞生于 **2019 年 10 月**（首个 Commit 于 `2019-10-09`）。
 | **失败善后** | 失败以 RpcException 直抛业务方 | **降级 Fallback**：`@RpcReference(fallback=...)` 兜底（Dubbo Mock 思想） |
 | **可观测性** | 调用计数与 RT（`service#method`） | 新增按原因归因的拒绝计数（circuit-open / rate-limit / concurrent-limit / client-busy）与降级计数 |
 
-治理三件全部以 Filter 形式挂载于消费端链（`Trace → Metrics → Fallback → RateLimit → CircuitBreaker → FailoverCluster`），与新 SPI 扩展点（`CircuitBreaker` / `RateLimiter`）一同延续「每个机制可单独阅读、单独 Debug、单独关掉」的教学立场；拒绝状态（`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`）延续 2.x「本地状态码」原则——只在消费端结算，绝不上网络线。
+治理三件全部以 Filter 形式挂载于消费端链（`Trace → Metrics → [Custom Consumer Filters] → [Fallback] → [RateLimit] → [CircuitBreaker] → FailoverCluster`），与新 SPI 扩展点（`CircuitBreaker` / `RateLimiter` / `Filter`）一同延续「每个机制可单独阅读、单独 Debug、单独关掉」的教学立场；拒绝状态（`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`）延续 2.x「本地状态码」原则——只在消费端结算，绝不上网络线。
 
-### 6. 历史源码检出指引
+### 6. 3.1：传输健壮性、真异步服务端与双端 Filter 扩展
+
+在 3.0 消费端治理闭环之上，3.1 聚焦生产链路中高频遇到的底层边界问题与扩展诉求：
+
+| 增强能力 | 核心机制 |
+|---|---|
+| **Failover 避重重试** | `FailoverClusterInvoker` 重试时按实例地址排除已失败节点，并按需刷新目录快照；全部节点尝试完毕后才回绕重试，避免在单台故障节点上空耗重试预算 |
+| **断线 Fail-Fast** | `PendingRequests` 建立按 Channel 的在途索引，连接意外断开（`channelInactive` / `exceptionCaught`）时立即以 `NETWORK_ERROR` 结算该连接上全部在途请求，并同步清理死连接引用与在途水位 |
+| **客户端读空闲探活** | 客户端 `IdleStateHandler` 升级为双向空闲检测：写空闲 30s 发心跳帧，连续 3 倍心跳周期（90s）无读事件（含心跳回显）即判定半开死连接并关闭触发 Fail-Fast |
+| **服务端真异步 & Deadline 感知** | `ServerHandler` 对异步服务通过 `CompletableFuture.whenComplete` 非阻塞回写响应（不再阻塞业务线程）；请求在业务队列等待超过调用方超时预算时直接跳过业务执行（`small-rpc.provider.deadline-check-enabled`，默认开启），并将剩余预算注入服务端 `RpcContext` |
+| **`RpcContext` 与 MDC 多跳透传** | `RpcContext` 线程上下文承载 `traceId`、业务隐式参数与服务端剩余超时（`getRemainingTimeoutMillis()`）；消费端 `TraceFilter` 按 `attachments > RpcContext > MDC > UUID` 继承 `traceId` 并单跳清理临时附件；服务端 `ProviderTraceFilter` 自动绑定 `RpcContext`/`MDC` 并在 `finally` 中严格清理，杜绝业务线程池复用泄漏 |
+| **`@RpcFilter` 与 Provider 侧 Filter 链** | `Filter` 成为一等 SPI 扩展点（支持 `order()`），Spring 容器自动发现标注 `@RpcFilter(side = CONSUMER\|PROVIDER\|BOTH, order = ...)` 的 Bean，并与 `small-rpc.consumer.filters` / `small-rpc.provider.filters` 配置的 SPI 扩展合并按 order 升序稳定排序；服务端默认装配 `ProviderTraceFilter → ProviderMetricsFilter → [ProviderRateLimitFilter] → [Custom Provider Filters]` |
+| **服务端指标与限流** | `RpcMetrics.provider()` 与 `RpcMetrics.consumer()`（等价 `RpcMetrics.getInstance()`）双端独立统计；服务端限流（`small-rpc.provider.governance.rate-limit.*`，默认关闭 opt-in）超限返回 `SERVER_ERROR` 并计入 `RpcMetrics.provider().rejections()` |
+
+### 7. 历史源码检出指引
 
 为了完整体验从「1.0 极简原型」到「2.0 工业级微内核」再到「3.0 治理闭环」的架构演进历程，推荐读者通过历史 Git Tag 检出代码进行对照学习：
 
@@ -139,7 +154,7 @@ git checkout master
 | `Registry` | `io.github.upowerman.core.registry.Registry` | `local`, `zookeeper`, `redis` | `local` |
 | `LoadBalancer` | `io.github.upowerman.core.loadbalance.LoadBalancer` | `random`, `roundrobin`, `weightedrandom` | `random` |
 | `Serializer` | `io.github.upowerman.core.serialize.Serializer` | `hessian`（typeId=1）、`json`（typeId=2，Jackson） | `hessian` |
-| `Filter` | `io.github.upowerman.core.filter.Filter` | `trace`、`metrics`（内置进消费端链） | — |
+| `Filter` | `io.github.upowerman.core.filter.Filter` | `trace`、`metrics`、`provider-trace`、`provider-metrics`（并支持 `@RpcFilter` Bean 与 `consumer.filters` / `provider.filters` SPI 扩展） | — |
 | `CircuitBreaker` | `io.github.upowerman.core.governance.CircuitBreaker` | `default`（滑动窗口 + 三态状态机） | `default` |
 | `RateLimiter` | `io.github.upowerman.core.governance.RateLimiter` | `tokenbucket`（令牌桶，容量=qps） | `tokenbucket` |
 
@@ -170,7 +185,37 @@ Object result = genericService.$invoke(
 
 ### 调用指标
 
-消费端链内置 `MetricsFilter`，按 `service#method` 累计 总数 / 成功 / 失败 / 累计 RT / 最大 RT，进程级单例 `RpcMetrics.getInstance().snapshot()` 读取单调累计快照（差值/时间窗即得 QPS）。3.0 治理扩展：快照新增 `rejections()`（按 circuit-open / rate-limit / concurrent-limit / client-busy 分原因归因）与 `degraded()`（Fallback 救回次数）。对接 Micrometer 等外部体系由使用方基于快照自行桥接。
+消费端链内置 `MetricsFilter`、服务端链内置 `ProviderMetricsFilter`，分别按 `service#method` 累计 总数 / 成功 / 失败 / 累计 RT / 最大 RT 到彼此隔离的进程级单例 `RpcMetrics.consumer()`（与历史 `RpcMetrics.getInstance()` 等价）与 `RpcMetrics.provider()`，调用 `.snapshot()` 读取单调累计快照（差值/时间窗即得 QPS）。快照暴露 `rejections()`（消费端按 `circuit-open` / `rate-limit` / `concurrent-limit` / `client-busy` 归因；服务端按 `rate-limit` / `concurrent-limit` 归因）与 `degraded()`（消费端 Fallback 救回次数）。对接 Micrometer 等外部体系由使用方基于快照自行桥接。
+
+### 上下文透传与自定义 Filter（3.1）
+
+业务代码可通过 `RpcContext` 传递隐式参数或在服务端读取 `traceId` 与剩余超时预算：
+
+```java
+// 消费端：写入本次调用的业务隐式参数（TraceFilter 发送后自动清理附件，保留 traceId 供同线程多跳继承）
+RpcContext.getContext()
+        .setTraceId("req-1001")
+        .setAttachment("tenant", "acme");
+helloService.hello("world");
+
+// 服务端：ProviderTraceFilter 自动绑定 RpcContext 与 SLF4J MDC("traceId")，请求结束自动清理
+String traceId = RpcContext.getContext().getTraceId();
+Object tenant = RpcContext.getContext().getAttachment("tenant");
+long remainingMs = RpcContext.getContext().getRemainingTimeoutMillis();
+```
+
+自定义拦截器既可通过 Spring Bean + `@RpcFilter` 自动注册，也可注册为 `Filter` SPI 并在 YAML 中通过 `small-rpc.consumer.filters` / `small-rpc.provider.filters` 启用（两者自动合并去重并按 `order` 升序排列，`@RpcFilter.order()` 非 0 时优先于 `Filter.order()`）：
+
+```java
+@Component
+@RpcFilter(side = RpcFilter.Side.BOTH, order = 10)
+public class AuditLogFilter implements Filter {
+    @Override
+    public CompletableFuture<Result> invoke(Invoker next, Invocation invocation) {
+        return next.invoke(invocation);
+    }
+}
+```
 
 ---
 
@@ -188,9 +233,9 @@ Object result = genericService.$invoke(
 
 ---
 
-## 🛡️ 消费端治理（3.0）
+## 🛡️ 消费端与服务端治理（3.0 / 3.1）
 
-治理三件以 Filter 形式挂在消费端链上，链序 `Trace → Metrics → Fallback → RateLimit → CircuitBreaker → FailoverCluster`；在途背压落在传输层。全部默认关闭（opt-in），升级零行为变化。与 2.x 一致的「本地状态码」原则：熔断/限流/在途上限的拒绝只在消费端本地结算（`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`），绝不上网络线。
+消费端治理以 Filter 形式挂在消费端链上，链序 `Trace → Metrics → [Custom Consumer Filters] → [Fallback] → [RateLimit] → [CircuitBreaker] → FailoverCluster`；在途背压落在传输层。服务端链序为 `ProviderTrace → ProviderMetrics → [ProviderRateLimit] → [Custom Provider Filters]`。所有治理开关全部默认关闭（opt-in），升级零行为变化。与 2.x 一致的「本地状态码」原则：消费端熔断/限流/在途上限的拒绝只在消费端本地结算（`CIRCUIT_OPEN` / `RATE_LIMITED` / `CLIENT_BUSY`），绝不上网络线；服务端限流拒绝返回 `SERVER_ERROR` 并计入 `RpcMetrics.provider().rejections()`。
 
 | 能力 | 机制 | 思想出处 |
 |---|---|---|
@@ -494,9 +539,15 @@ public class HelloController {
 | `small-rpc.provider.business-threads` | `8` | Integer | 服务端业务线程池线程数（请求反序列化与反射执行，不占 Netty IO 线程） |
 | `small-rpc.provider.business-queue-capacity` | `0` | Integer | 业务线程池有界队列容量；0 = 无界。>0 时打满后由提交线程执行（CallerRuns 背压），不拒绝请求 |
 | `small-rpc.provider.shutdown-drain-ms` | `10000` | Long | 优雅停机排空上限（毫秒）：停机时先摘注册再等在途请求完成；0 = 不等待直接关闭 |
+| `small-rpc.provider.deadline-check-enabled` | `true` | Boolean | 服务端排队 Deadline 感知开关（3.1）：排队耗时超过调用方超时预算时直接跳过业务执行 |
+| `small-rpc.provider.filters` | `[]` | List<String> | 服务端通过 SPI 扩展名启用的自定义 `Filter` 列表（与 `@RpcFilter` Bean 合并按 order 排序） |
+| `small-rpc.provider.governance.rate-limit.enabled` | `false` | Boolean | 服务端限流开关（3.1，opt-in） |
+| `small-rpc.provider.governance.rate-limit.qps` | `0` | Integer | 服务端每资源（`service#method`）令牌桶速率（每秒）；0 = 不限速 |
+| `small-rpc.provider.governance.rate-limit.max-concurrent` | `0` | Integer | 服务端每资源（`service#method`）并发上限（信号量）；0 = 不限并发 |
 | `small-rpc.consumer.enabled` | `true` | Boolean | 是否启用服务消费端 |
 | `small-rpc.consumer.timeout-ms` | `3000` | Long | 全局默认单次调用超时（deadline 预算，含重试）；`@RpcReference.timeout` 未设置时生效 |
 | `small-rpc.consumer.retries` | `1` | Integer | 全局默认失败重试次数（0 = 不重试）；`@RpcReference.retries` 未设置时生效 |
+| `small-rpc.consumer.filters` | `[]` | List<String> | 消费端通过 SPI 扩展名启用的自定义 `Filter` 列表（挂载于 `MetricsFilter` 之后、`FallbackFilter` 之前） |
 | `small-rpc.serializer` | `hessian` | String | 消费端序列化 SPI 名：`hessian` / `json`；服务端按帧 codec 自动识别，两端无需对称配置 |
 | `small-rpc.registry.type` | `local` | String | 注册中心 SPI 扩展名：`local` / `zookeeper` / `redis` |
 | `small-rpc.registry.local.direct-address` | `""` | String | Local 直连模式下的目标 Provider 地址（支持 IDE 属性智能补全） |
@@ -532,7 +583,7 @@ public class HelloController {
 
 ## 🔄 架构与调用全链路时序图
 
-### 3.0 端到端调用时序（含治理链）
+### 3.1 端到端调用时序（含双端 Filter 与治理链）
 
 ```mermaid
 sequenceDiagram
@@ -541,6 +592,7 @@ sequenceDiagram
     participant Proxy as JDK 动态代理
     participant Trace as TraceFilter
     participant Metrics as MetricsFilter
+    participant CFilter as Custom Consumer Filters
     participant FB as FallbackFilter
     participant RL as RateLimitFilter
     participant CB as CircuitBreakerFilter
@@ -548,34 +600,39 @@ sequenceDiagram
     participant Dir as CachingServiceDirectory
     participant LB as LoadBalancer (SPI)
     participant Client as NettyClientTransport
-    participant Server as RpcServer
+    participant Server as RpcServer (Deadline检查)
+    participant PFilter as Provider Filter Chain
     participant Invoker as ReflectiveInvoker
     participant Svc as @RpcService Bean
 
     App->>Proxy: helloService.hello("p3")
-    Proxy->>Trace: invoke(Invocation)
+    Proxy->>Trace: invoke(Invocation) [透传 traceId 与 RpcContext 附件]
     Trace->>Metrics: invoke(Invocation)
-    Metrics->>FB: invoke(Invocation)
+    Metrics->>CFilter: invoke(Invocation)
+    CFilter->>FB: invoke(Invocation)
     FB->>RL: invoke(Invocation)
     RL->>CB: invoke(Invocation)
     CB->>CB: tryPass？OPEN 时立即以 CIRCUIT_OPEN 结算
     CB->>Cluster: invoke(Invocation)
     Cluster->>Dir: list(Invocation) [从本地只读快照取实例]
     Dir-->>Cluster: List<ServiceInstance>
-    Cluster->>LB: select(invokers, invocation)
+    Cluster->>LB: select(invokers, invocation) [重试避重]
     LB-->>Cluster: 选出目标 RemoteInvoker
     Cluster->>Client: invoke(Invocation)
     Client->>Server: 发送自研二进制协议 Frame (Magic 0x5352)
-    Server->>Invoker: 解码校验并派发业务线程
-    Invoker->>Svc: 反射调用业务方法
-    Svc-->>Invoker: 返回业务 DTO
-    Invoker-->>Server: Result (Status.SUCCESS)
-    Server-->>Client: 回写响应 Frame
+    Server->>PFilter: 解码校验 + Deadline 检查后派发业务线程
+    PFilter->>Invoker: ProviderTrace → ProviderMetrics → [ProviderRateLimit] → [Custom]
+    Invoker->>Svc: 反射调用业务方法（同步或真异步 Future）
+    Svc-->>Invoker: 返回业务 DTO / CompletableFuture
+    Invoker-->>PFilter: Result (Status.SUCCESS)
+    PFilter-->>Server: 清理 RpcContext/MDC + 记服务端指标 + 释放许可
+    Server-->>Client: whenComplete 真异步回写响应 Frame
     Client-->>Cluster: CompletableFuture.completedFuture(Result)
     Cluster-->>CB: Result（回填熔断统计，含重试终态）
     CB-->>RL: Result（释放并发许可）
     RL-->>FB: Result（非 SUCCESS 时调用 fallback 兜底）
-    FB-->>Metrics: Result（降级时记 degraded）
+    FB-->>CFilter: Result
+    CFilter-->>Metrics: Result（降级时记 degraded）
     Metrics-->>Trace: Result（计数/计时）
     Trace-->>Proxy: Result.value()
     Proxy-->>App: 返回 HelloDTO

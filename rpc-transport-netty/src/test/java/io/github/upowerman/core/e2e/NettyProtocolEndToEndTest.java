@@ -2,9 +2,11 @@ package io.github.upowerman.core.e2e;
 
 import io.github.upowerman.core.RpcConstants;
 import io.github.upowerman.core.cluster.FailoverClusterInvoker;
+import io.github.upowerman.core.context.RpcContext;
 import io.github.upowerman.core.directory.ServiceDirectory;
 import io.github.upowerman.core.directory.ServiceInstance;
 import io.github.upowerman.core.filter.Filter;
+import io.github.upowerman.core.filter.ProviderTraceFilter;
 import io.github.upowerman.core.filter.TraceFilter;
 import io.github.upowerman.core.invocation.GenericInvocation;
 import io.github.upowerman.core.invocation.Invocation;
@@ -44,10 +46,15 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.slf4j.MDC;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -346,5 +353,174 @@ public class NettyProtocolEndToEndTest {
             localTransport.shutdown();
             ephemeralServer.shutdown();
         }
+    }
+
+    /**
+     * 3.1.0 真实 Netty 端到端链路追踪与上下文透传（A → B → C）：
+     * 验证消费端 TraceFilter → Netty → 服务端 ProviderTraceFilter 的 traceId / MDC / RpcContext 隐式参数透传、
+     * 多跳 traceId 自动继承、以及请求结束后服务端业务线程 RpcContext 与 MDC 的干净清理。
+     */
+    @Test
+    public void traceContextAndMdcPropagateAcrossMultiHopAndCleanUpServerThreads() throws Exception {
+        int portB = freePort();
+        int portC = freePort();
+        final String addrB = "127.0.0.1:" + portB;
+        final String addrC = "127.0.0.1:" + portC;
+
+        final NettyTransport hopTransport = new NettyTransport(HESSIAN);
+        final AtomicBoolean bContextCleanedAfterCall = new AtomicBoolean(false);
+        final AtomicBoolean bMdcCleanedAfterCall = new AtomicBoolean(false);
+        final AtomicBoolean cContextCleanedAfterCall = new AtomicBoolean(false);
+        final AtomicBoolean cMdcCleanedAfterCall = new AtomicBoolean(false);
+        final AtomicReference<String> cThreadName1 = new AtomicReference<String>();
+        final AtomicReference<String> cThreadName2 = new AtomicReference<String>();
+
+        Filter bCleanupObserver = new Filter() {
+            @Override
+            public CompletableFuture<Result> invoke(Invoker next, Invocation invocation) {
+                try {
+                    return next.invoke(invocation);
+                } finally {
+                    bContextCleanedAfterCall.set(RpcContext.peek() == null);
+                    bMdcCleanedAfterCall.set(MDC.get(RpcConstants.ATTACH_TRACE_ID) == null);
+                }
+            }
+        };
+        Filter cCleanupObserver = new Filter() {
+            @Override
+            public CompletableFuture<Result> invoke(Invoker next, Invocation invocation) {
+                try {
+                    return next.invoke(invocation);
+                } finally {
+                    cContextCleanedAfterCall.set(RpcContext.peek() == null);
+                    cMdcCleanedAfterCall.set(MDC.get(RpcConstants.ATTACH_TRACE_ID) == null);
+                }
+            }
+        };
+
+        // 单业务线程服务端，确保第二次调用复用同一线程，直观验证线程上下文零泄漏
+        RpcServer serverC = new RpcServer(portC, new SerializerRegistry().register(HESSIAN), 1, 0, 2000L, true);
+        serverC.setFilters(Arrays.<Filter>asList(cCleanupObserver, new ProviderTraceFilter()));
+        serverC.register(EchoService.class.getName(),
+                new ReflectiveInvoker(EchoService.class, new EchoService() {
+                    @Override
+                    public EchoDTO echo(EchoDTO dto) {
+                        if ("first".equals(dto.getMsg())) {
+                            cThreadName1.set(Thread.currentThread().getName());
+                        } else {
+                            cThreadName2.set(Thread.currentThread().getName());
+                        }
+                        RpcContext ctx = RpcContext.peek();
+                        String trace = ctx == null ? "null" : String.valueOf(ctx.getTraceId());
+                        String mdc = String.valueOf(MDC.get(RpcConstants.ATTACH_TRACE_ID));
+                        String tenant = ctx == null ? "null" : String.valueOf(ctx.getAttachment("tenant"));
+                        String hop = ctx == null ? "null" : String.valueOf(ctx.getAttachment("hop"));
+                        boolean hasDeadline = ctx != null && ctx.getRemainingTimeoutMillis() > 0L;
+                        return new EchoDTO("C[trace=" + trace + ",mdc=" + mdc
+                                + ",tenant=" + tenant + ",hop=" + hop + ",deadline=" + hasDeadline + "]");
+                    }
+
+                    @Override
+                    public CompletableFuture<EchoDTO> echoAsync(EchoDTO dto) {
+                        return CompletableFuture.completedFuture(echo(dto));
+                    }
+                }));
+        serverC.start();
+
+        final EchoService clientBToC = newProxyForAddress(hopTransport, addrC, 0, 10000L);
+
+        RpcServer serverB = new RpcServer(portB, new SerializerRegistry().register(HESSIAN), 1, 0, 2000L, true);
+        serverB.setFilters(Arrays.<Filter>asList(bCleanupObserver, new ProviderTraceFilter()));
+        serverB.register(EchoService.class.getName(),
+                new ReflectiveInvoker(EchoService.class, new EchoService() {
+                    @Override
+                    public EchoDTO echo(EchoDTO dto) {
+                        RpcContext ctx = RpcContext.peek();
+                        String trace = ctx == null ? "null" : String.valueOf(ctx.getTraceId());
+                        String mdc = String.valueOf(MDC.get(RpcConstants.ATTACH_TRACE_ID));
+                        String tenant = ctx == null ? "null" : String.valueOf(ctx.getAttachment("tenant"));
+                        if ("first".equals(dto.getMsg()) && ctx != null) {
+                            // B 仅追加业务隐式参数，不手动设置 traceId，验证下游调用自动继承同一 traceId
+                            ctx.setAttachment("hop", "B->C");
+                        }
+                        EchoDTO fromC = clientBToC.echo(dto);
+                        return new EchoDTO("B[trace=" + trace + ",mdc=" + mdc
+                                + ",tenant=" + tenant + "]|" + fromC.getMsg());
+                    }
+
+                    @Override
+                    public CompletableFuture<EchoDTO> echoAsync(EchoDTO dto) {
+                        return CompletableFuture.completedFuture(echo(dto));
+                    }
+                }));
+        serverB.start();
+
+        EchoService clientAToB = newProxyForAddress(hopTransport, addrB, 0, 10000L);
+        try {
+            // 第一跳：A 显式注入 traceId 与业务隐式参数
+            RpcContext.clear();
+            MDC.clear();
+            RpcContext.getContext()
+                    .setTraceId("trace-e2e-abc")
+                    .setAttachment("tenant", "t-alpha");
+
+            EchoDTO firstOut = clientAToB.echo(new EchoDTO("first"));
+            String firstMsg = firstOut.getMsg();
+            assertEquals("B[trace=trace-e2e-abc,mdc=trace-e2e-abc,tenant=t-alpha]|"
+                    + "C[trace=trace-e2e-abc,mdc=trace-e2e-abc,tenant=t-alpha,hop=B->C,deadline=true]",
+                    firstMsg);
+
+            // 消费端单次调用后：附件已自动清理，traceId 保持不变供同线程多跳复用
+            assertEquals("trace-e2e-abc", RpcContext.peek().getTraceId());
+            assertNull(RpcContext.peek().getAttachment("tenant"));
+
+            // 服务端 B / C 业务线程在 ProviderTraceFilter 退出后必须完全清理 RpcContext 与 MDC
+            assertTrue("server B RpcContext must be cleared after request", bContextCleanedAfterCall.get());
+            assertTrue("server B MDC must be cleared after request", bMdcCleanedAfterCall.get());
+            assertTrue("server C RpcContext must be cleared after request", cContextCleanedAfterCall.get());
+            assertTrue("server C MDC must be cleared after request", cMdcCleanedAfterCall.get());
+
+            // 第二跳：清空 A 端上下文后再发一次不带业务隐式参数的调用，验证服务端线程复用无历史残留
+            RpcContext.clear();
+            MDC.clear();
+            EchoDTO secondOut = clientAToB.echo(new EchoDTO("second"));
+            String secondMsg = secondOut.getMsg();
+            assertEquals("单线程服务端两次请求应复用同一业务线程", cThreadName1.get(), cThreadName2.get());
+            assertFalse("第二次请求不得残留旧 traceId", secondMsg.contains("trace-e2e-abc"));
+            assertTrue("第二次请求 B 不得残留 tenant", secondMsg.contains("tenant=null"));
+            assertTrue("第二次请求 C 不得残留 hop", secondMsg.contains("hop=null"));
+            assertTrue("第二次请求后 server B RpcContext 仍应干净清理", bContextCleanedAfterCall.get());
+            assertTrue("第二次请求后 server B MDC 仍应干净清理", bMdcCleanedAfterCall.get());
+            assertTrue("第二次请求后 server C RpcContext 仍应干净清理", cContextCleanedAfterCall.get());
+            assertTrue("第二次请求后 server C MDC 仍应干净清理", cMdcCleanedAfterCall.get());
+        } finally {
+            RpcContext.clear();
+            MDC.clear();
+            hopTransport.shutdown();
+            serverB.shutdown();
+            serverC.shutdown();
+        }
+    }
+
+    private static EchoService newProxyForAddress(NettyTransport customTransport,
+                                                  String targetAddress,
+                                                  int retries,
+                                                  long timeoutMillis) {
+        final List<ServiceInstance> instances =
+                Arrays.asList(new ServiceInstance(targetAddress));
+        ServiceDirectory directory = new ServiceDirectory() {
+            @Override
+            public List<ServiceInstance> list(String service) {
+                return instances;
+            }
+
+            @Override
+            public void subscribe(String service) {
+            }
+        };
+        Invoker cluster = new FailoverClusterInvoker(directory, new RoundRobinLoadBalancer(),
+                new RemoteInvoker(customTransport, EchoService.class), retries, timeoutMillis);
+        return new RpcProxyFactory<EchoService>(EchoService.class,
+                Collections.<Filter>singletonList(new TraceFilter()), cluster).getProxy();
     }
 }

@@ -30,8 +30,6 @@ public class NettyTransport implements Transport {
     /** 兜底默认单请求超时（毫秒）；调用未显式携带 ATTACH_TIMEOUT 时使用 */
     public static final long DEFAULT_REQUEST_TIMEOUT_MILLIS = 30000L;
 
-    static final int CLIENT_READ_IDLE_SECONDS = RpcConstants.HEARTBEAT_INTERVAL_SECONDS * 3; // 合并后切为 RpcConstants.CLIENT_READ_IDLE_SECONDS
-
     private static final int CONNECT_TIMEOUT_MILLIS = 3000;
 
     private final Serializer serializer;
@@ -116,7 +114,7 @@ public class NettyTransport implements Transport {
                     @Override
                     protected void initChannel(final SocketChannel ch) {
                         ch.pipeline()
-                                .addLast(new IdleStateHandler(CLIENT_READ_IDLE_SECONDS,
+                                .addLast(new IdleStateHandler(RpcConstants.CLIENT_READ_IDLE_SECONDS,
                                         RpcConstants.HEARTBEAT_INTERVAL_SECONDS, 0))
                                 .addLast(new FrameDecoder())
                                 .addLast(new FrameEncoder())

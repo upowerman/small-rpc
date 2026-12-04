@@ -1,5 +1,7 @@
 package io.github.upowerman.spring.boot;
 
+import io.github.upowerman.core.filter.Filter;
+import io.github.upowerman.core.filter.RpcFilter;
 import io.github.upowerman.core.generic.GenericService;
 import io.github.upowerman.core.generic.GenericServiceFactory;
 import io.github.upowerman.core.governance.CircuitBreakerRule;
@@ -9,13 +11,15 @@ import io.github.upowerman.core.serialize.Serializer;
 import io.github.upowerman.core.spi.SpiLoader;
 import io.github.upowerman.core.transport.NettyTransport;
 import io.github.upowerman.spring.ReferenceBeanPostProcessor;
-import org.springframework.beans.factory.BeanFactory;
+import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+import java.util.List;
 
 /**
  * 消费方自动装配：SPI 取注册中心 → NettyTransport（内部经 SPI 取默认序列化器）
@@ -61,32 +65,39 @@ public class Rpc2ConsumerAutoConfiguration {
     public ReferenceBeanPostProcessor referenceBeanPostProcessor(NettyTransport nettyTransport,
                                                                  Registry rpc2Registry,
                                                                  Rpc2Properties properties,
-                                                                 BeanFactory beanFactory) {
+                                                                 ListableBeanFactory beanFactory) {
         // small-rpc.loadbalance 与 small-rpc.consumer.timeout-ms/retries 在此进入链路：
         // 注解未指定时作为缺省负载均衡扩展名 / 缺省超时与重试；
         // BeanFactory 供 @RpcReference.fallback 优先解析容器 bean；
-        // 治理规则在此构建——非法配置启动即失败（大声失败原则）
+        // 治理规则与自定义消费端 Filter 在此构建——非法配置启动即失败（大声失败原则）
         Rpc2Properties.Consumer consumer = properties.getConsumer();
+        List<Filter> customFilters = FilterSupport.collect(
+                beanFactory, consumer.getFilters(), RpcFilter.Side.CONSUMER);
         return new ReferenceBeanPostProcessor(nettyTransport, rpc2Registry, properties.getLoadBalance(),
                 consumer.getTimeoutMs(), consumer.getRetries(),
                 resolveCircuitBreakerRule(consumer),
                 resolveRateLimitRule(consumer),
                 resolveMaxConcurrent(consumer),
-                beanFactory);
+                beanFactory,
+                customFilters);
     }
 
-    /** C7：泛化调用门面——网关/运维场景不引入业务接口 jar 直接按服务名+方法名调用（同步挂载全局治理规则） */
+    /** C7：泛化调用门面——网关/运维场景不引入业务接口 jar 直接按服务名+方法名调用（同步挂载全局治理规则与自定义消费端 Filter） */
     @Bean
     @ConditionalOnMissingBean(GenericService.class)
     public GenericService smallRpcGenericService(NettyTransport nettyTransport,
                                                  Registry rpc2Registry,
-                                                 Rpc2Properties properties) {
+                                                 Rpc2Properties properties,
+                                                 ListableBeanFactory beanFactory) {
         Rpc2Properties.Consumer consumer = properties.getConsumer();
+        List<Filter> customFilters = FilterSupport.collect(
+                beanFactory, consumer.getFilters(), RpcFilter.Side.CONSUMER);
         return GenericServiceFactory.create(nettyTransport, rpc2Registry, properties.getLoadBalance(),
                 consumer.getRetries(), consumer.getTimeoutMs(),
                 resolveCircuitBreakerRule(consumer),
                 resolveRateLimitRule(consumer),
-                resolveMaxConcurrent(consumer));
+                resolveMaxConcurrent(consumer),
+                customFilters);
     }
 
     private static CircuitBreakerRule resolveCircuitBreakerRule(Rpc2Properties.Consumer consumer) {

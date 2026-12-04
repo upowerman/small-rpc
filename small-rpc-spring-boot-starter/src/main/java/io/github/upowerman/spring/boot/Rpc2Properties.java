@@ -2,7 +2,9 @@ package io.github.upowerman.spring.boot;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /** small-rpc.* 配置项 */
@@ -36,6 +38,12 @@ public class Rpc2Properties {
         private int businessQueueCapacity = 0;
         /** 优雅停机排空上限（毫秒）：停机时等待在途请求完成的时间；0 = 不等待直接关闭 */
         private long shutdownDrainMs = 10000;
+        /** 服务端排队 Deadline 感知开关（3.1）：true = 排队已超调用方超时预算的请求直接跳过业务执行 */
+        private boolean deadlineCheckEnabled = true;
+        /** 服务端通过 SPI 扩展名启用的自定义 Filter 列表（与 @RpcFilter Spring Bean 合并按 order 排序） */
+        private List<String> filters = new ArrayList<String>();
+        /** 服务端治理配置（3.1：默认关闭，opt-in） */
+        private ProviderGovernance governance = new ProviderGovernance();
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -53,6 +61,20 @@ public class Rpc2Properties {
         public void setBusinessQueueCapacity(int businessQueueCapacity) { this.businessQueueCapacity = businessQueueCapacity; }
         public long getShutdownDrainMs() { return shutdownDrainMs; }
         public void setShutdownDrainMs(long shutdownDrainMs) { this.shutdownDrainMs = shutdownDrainMs; }
+        public boolean isDeadlineCheckEnabled() { return deadlineCheckEnabled; }
+        public void setDeadlineCheckEnabled(boolean deadlineCheckEnabled) { this.deadlineCheckEnabled = deadlineCheckEnabled; }
+        public List<String> getFilters() { return filters; }
+        public void setFilters(List<String> filters) { this.filters = filters; }
+        public ProviderGovernance getGovernance() { return governance; }
+        public void setGovernance(ProviderGovernance governance) { this.governance = governance; }
+    }
+
+    /** 3.1 服务端治理：服务端限流（默认关闭，opt-in） */
+    public static class ProviderGovernance {
+        private Governance.RateLimit rateLimit = new Governance.RateLimit();
+
+        public Governance.RateLimit getRateLimit() { return rateLimit; }
+        public void setRateLimit(Governance.RateLimit rateLimit) { this.rateLimit = rateLimit; }
     }
 
     public static class Consumer {
@@ -64,6 +86,8 @@ public class Rpc2Properties {
         private int retries = 1;
         /** 客户端在途请求上限；0 = 不限。超限以 CLIENT_BUSY 快速失败（3.0 治理背压） */
         private int maxInFlight = 0;
+        /** 消费端通过 SPI 扩展名启用的自定义 Filter 列表（与 @RpcFilter Spring Bean 合并按 order 排序） */
+        private List<String> filters = new ArrayList<String>();
         /** 消费端治理配置（3.0：默认整体关闭，opt-in） */
         private Governance governance = new Governance();
 
@@ -75,6 +99,8 @@ public class Rpc2Properties {
         public void setRetries(int retries) { this.retries = retries; }
         public int getMaxInFlight() { return maxInFlight; }
         public void setMaxInFlight(int maxInFlight) { this.maxInFlight = maxInFlight; }
+        public List<String> getFilters() { return filters; }
+        public void setFilters(List<String> filters) { this.filters = filters; }
         public Governance getGovernance() { return governance; }
         public void setGovernance(Governance governance) { this.governance = governance; }
     }

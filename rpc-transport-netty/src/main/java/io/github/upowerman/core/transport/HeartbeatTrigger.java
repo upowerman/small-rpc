@@ -1,5 +1,6 @@
 package io.github.upowerman.core.transport;
 
+import io.github.upowerman.core.RpcConstants;
 import io.github.upowerman.core.protocol.Frame;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -28,7 +29,7 @@ class HeartbeatTrigger extends ChannelDuplexHandler {
                 ctx.writeAndFlush(Frame.heartbeat(0L));
             } else if (state == IdleState.READER_IDLE) {
                 logger.warn("rpc2 client closes idle connection: {} (no read for {}s)",
-                        ctx.channel().remoteAddress(), NettyTransport.CLIENT_READ_IDLE_SECONDS);
+                        ctx.channel().remoteAddress(), RpcConstants.CLIENT_READ_IDLE_SECONDS);
                 ctx.close();
             } else {
                 super.userEventTriggered(ctx, evt);
