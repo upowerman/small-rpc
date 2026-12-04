@@ -115,7 +115,11 @@ public class PendingRequests {
             inFlight.incrementAndGet();
         }
         if (channel != null) {
-            channelRequests.computeIfAbsent(channel, k -> ConcurrentHashMap.newKeySet()).add(requestId);
+            channelRequests.compute(channel, (k, set) -> {
+                Set<Long> ids = set != null ? set : ConcurrentHashMap.newKeySet();
+                ids.add(requestId);
+                return ids;
+            });
             if (!channel.isActive()) {
                 complete(requestId, DefaultResult.failure(Status.NETWORK_ERROR,
                         new RpcException("connection inactive: " + channel.remoteAddress())));
@@ -191,17 +195,14 @@ public class PendingRequests {
         return failed;
     }
 
-    private void detachChannel(Channel channel, long requestId) {
+    private void detachChannel(final Channel channel, final long requestId) {
         if (channel == null) {
             return;
         }
-        Set<Long> ids = channelRequests.get(channel);
-        if (ids != null) {
+        channelRequests.computeIfPresent(channel, (k, ids) -> {
             ids.remove(requestId);
-            if (ids.isEmpty() && !channel.isActive()) {
-                channelRequests.remove(channel, ids);
-            }
-        }
+            return (ids.isEmpty() && !channel.isActive()) ? null : ids;
+        });
     }
 
     public int size() {

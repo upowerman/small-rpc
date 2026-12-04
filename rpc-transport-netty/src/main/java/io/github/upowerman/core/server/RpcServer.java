@@ -136,18 +136,20 @@ public class RpcServer {
         return this;
     }
 
-    /** 替换全部服务端 Filter 列表；传入 null 或空列表清空全部 Filter */
+    /** 替换全部服务端 Filter 列表；传入 null 或空列表清空全部 Filter（列表含 null 时整体拒绝、不破坏已有配置） */
     public RpcServer setFilters(List<Filter> filters) {
+        List<Filter> validated = new ArrayList<Filter>();
+        if (filters != null) {
+            for (Filter filter : filters) {
+                if (filter == null) {
+                    throw new IllegalArgumentException("filter must not be null");
+                }
+                validated.add(filter);
+            }
+        }
         synchronized (filterLock) {
             providerFilters.clear();
-            if (filters != null) {
-                for (Filter filter : filters) {
-                    if (filter == null) {
-                        throw new IllegalArgumentException("filter must not be null");
-                    }
-                    providerFilters.add(filter);
-                }
-            }
+            providerFilters.addAll(validated);
             rebuildProviders();
         }
         return this;

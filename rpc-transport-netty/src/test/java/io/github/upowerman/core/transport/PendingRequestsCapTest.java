@@ -265,4 +265,80 @@ public class PendingRequestsCapTest {
             activeChannel.finishAndReleaseAll();
         }
     }
+
+    /** 并发压测 register(channel) 与 exceptionCaught(failChannel -> close -> failChannel) 交替：绝不遗漏孤儿条目且 inFlight 精确归零 */
+    @Test
+    public void concurrentRegisterAndFailChannelLeavesNoOrphans() throws Exception {
+        final int rounds = 20;
+        final int threads = 8;
+        final PendingRequests pending = new PendingRequests(threads);
+        for (int r = 0; r < rounds; r++) {
+            final EmbeddedChannel channel = new EmbeddedChannel();
+            final CyclicBarrier start = new CyclicBarrier(threads + 1);
+            final CountDownLatch done = new CountDownLatch(threads + 1);
+            final List<CompletableFuture<Result>> futures = new CopyOnWriteArrayList<CompletableFuture<Result>>();
+
+            for (int i = 0; i < threads; i++) {
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            long id = pending.nextRequestId();
+                            start.await();
+                            futures.add(pending.register(id, 30_000, channel));
+                        } catch (Throwable t) {
+                            throw new AssertionError(t);
+                        } finally {
+                            done.countDown();
+                        }
+                    }
+                }).start();
+            }
+
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        start.await();
+                        // 模拟 ResponseHandler.exceptionCaught -> close -> channelInactive 路径
+                        pending.failChannel(channel, new RuntimeException("boom"));
+                        channel.close();
+                        pending.failChannel(channel, null);
+                    } catch (Throwable t) {
+                        throw new AssertionError(t);
+                    } finally {
+                        done.countDown();
+                    }
+                }
+            }).start();
+
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals(threads, futures.size());
+            for (CompletableFuture<Result> f : futures) {
+                Result res = f.get(1, TimeUnit.SECONDS);
+                assertEquals(Status.NETWORK_ERROR, res.status());
+            }
+            assertEquals("第 " + r + " 轮后不得残留孤儿条目", 0, pending.size());
+            channel.finishAndReleaseAll();
+        }
+
+        // 验证 inFlight 计数完全守恒：可再精准注册满 threads 个，第 threads+1 个触发 CLIENT_BUSY
+        EmbeddedChannel check = new EmbeddedChannel();
+        try {
+            List<Long> ids = new CopyOnWriteArrayList<Long>();
+            for (int i = 0; i < threads; i++) {
+                long id = pending.nextRequestId();
+                ids.add(id);
+                assertFalse(pending.register(id, 30_000, check).isDone());
+            }
+            assertEquals(Status.CLIENT_BUSY,
+                    pending.register(pending.nextRequestId(), 30_000, check).get(1, TimeUnit.SECONDS).status());
+            for (Long id : ids) {
+                pending.complete(id, DefaultResult.success("ok"));
+            }
+            assertEquals(0, pending.size());
+        } finally {
+            check.finishAndReleaseAll();
+        }
+    }
 }

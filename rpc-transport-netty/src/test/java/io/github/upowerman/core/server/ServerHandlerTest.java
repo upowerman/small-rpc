@@ -652,6 +652,22 @@ public class ServerHandlerTest {
             assertEquals(Status.SUCCESS, r2.status());
             assertEquals(Arrays.asList("A-before", "B-before", "target", "B-after", "A-after"), trace);
 
+            // 验证 setFilters 含 null 元素时整体拒绝，且不破坏已生效的 Filter 链
+            try {
+                server.setFilters(Arrays.asList(filterC, null));
+                fail("setFilters 含 null 元素应抛 IllegalArgumentException");
+            } catch (IllegalArgumentException expected) {
+                // 预期
+            }
+            trace.clear();
+            Result rAfterInvalid = new RemoteInvoker(transport, EchoService.class).invoke(
+                    new GenericInvocation("svc.after", "echo",
+                            new Class<?>[]{EchoDTO.class}, new Object[]{new EchoDTO("2b")}, attach))
+                    .get(5, TimeUnit.SECONDS);
+            assertEquals(Status.SUCCESS, rAfterInvalid.status());
+            assertEquals("无效 setFilters 不得破坏既有 filter 配置",
+                    Arrays.asList("A-before", "B-before", "target", "B-after", "A-after"), trace);
+
             // 验证 setFilters 替换全部 Filter 且不叠加旧链
             trace.clear();
             server.setFilters(Collections.singletonList(filterC));
