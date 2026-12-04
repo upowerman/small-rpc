@@ -297,7 +297,7 @@ small-rpc:
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>small-rpc-spring-boot-starter</artifactId>
-    <version>3.0.0</version>
+    <version>3.0.1</version>
 </dependency>
 
 <!-- 生产环境集群部署：按需引入分布式注册中心实现（二选一） -->
@@ -305,14 +305,14 @@ small-rpc:
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-zookeeper</artifactId>
-    <version>3.0.0</version>
+    <version>3.0.1</version>
 </dependency>
 
 <!-- 2. Redis 注册中心 -->
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-redis</artifactId>
-    <version>3.0.0</version>
+    <version>3.0.1</version>
 </dependency>
 ```
 
@@ -375,19 +375,19 @@ public class HelloController {
 
 2. **启动提供方实例 1**（Web: 8090, RPC: 7081）：
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.0.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
      --spring.profiles.active=zookeeper --server.port=8090 --small-rpc.provider.rpc2-port=7081
    ```
 
 3. **启动提供方实例 2**（Web: 8092, RPC: 7082）：
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.0.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
      --spring.profiles.active=zookeeper --server.port=8092 --small-rpc.provider.rpc2-port=7082
    ```
 
 4. **启动消费方**（Web: 8091）：
    ```bash
-   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.0.jar \
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
      --spring.profiles.active=zookeeper --server.port=8091
    ```
 
@@ -461,16 +461,22 @@ public class HelloController {
 
 ### 场景 E：限流与在途上限（3.0 治理演示）
 
-示例客户端已配置 `rate-limit.qps=50` 与 `max-in-flight=100`。
+示例客户端默认开启了 `rate-limit.qps=50` 与 `max-in-flight=100`。由于 `RateLimitFilter` 位于传输层 `PendingRequests` 上游，突发请求会先受令牌桶 `qps=50` 约束，故两部分建议分别验证：
 
-1. **限流验证**：突发压测触发令牌桶拒绝，部分请求立即失败（RATE_LIMITED，被 fallback 接住）：
+1. **限流验证**：保持示例默认配置启动消费方，突发压测触发令牌桶拒绝，部分请求立即失败（RATE_LIMITED，被 fallback 接住）：
    ```bash
    for i in {1..100}; do curl -s "http://127.0.0.1:8091/rpc2/protected-hello?name=rl-$i" & done; wait
    ```
    响应中混合 `hello world` 与 `degraded: provider unavailable`（后者即限流拒绝被兜底的调用）。
-2. **在途上限验证**：用 `name=slow-...` 让服务端阻塞 4s 占住 in-flight 名额，并发超过 `max-in-flight` 的请求立即得到 CLIENT_BUSY（不会堆积在客户端内存）：
+2. **在途上限验证**：为避免请求先被 `qps=50` 拦下，演示 CLIENT_BUSY 时请用启动参数临时关闭限流并将 `max-in-flight` 调低（例如 `20`）后重启消费方：
    ```bash
-   for i in {1..120}; do curl -s "http://127.0.0.1:8091/rpc2/protected-hello?name=slow-$i" & done; wait
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
+     --small-rpc.consumer.governance.rate-limit.enabled=false \
+     --small-rpc.consumer.max-in-flight=20
+   ```
+   然后用 `name=slow-...` 让服务端阻塞 4s 占住 in-flight 名额，并发超过 20 的请求立即得到 CLIENT_BUSY（不写网络、不堆积在客户端内存，并由 fallback 兜底）：
+   ```bash
+   for i in {1..30}; do curl -s "http://127.0.0.1:8091/rpc2/protected-hello?name=slow-$i" & done; wait
    ```
 3. **指标归因**：消费端日志或运维端点读取 `RpcMetrics.snapshot()`，`rejections()` 按原因（circuit-open / rate-limit / concurrent-limit / client-busy）分列，`degraded()` 为兜底触发次数。
 
@@ -520,7 +526,7 @@ public class HelloController {
 | `small-rpc.consumer.governance.circuit-breaker.half-open-probes` | `1` | Integer | 半开探测名额 |
 | `small-rpc.consumer.governance.rate-limit.enabled` | `false` | Boolean | 限流开关（opt-in） |
 | `small-rpc.consumer.governance.rate-limit.qps` | `0` | Integer | 每资源令牌桶速率（每秒）；0 = 不限速 |
-| `small-rpc.consumer.governance.rate-limit.max-concurrent` | `0` | Integer | 每资源并发上限（信号量）；0 = 不限并发。注意：作用域为**单个 @RpcReference 引用**（每个代理独立计数），同一接口注入多个字段时上限按字段数放大 |
+| `small-rpc.consumer.governance.rate-limit.max-concurrent` | `0` | Integer | 每资源（`service#method`）进程级并发上限（信号量）；0 = 不限并发 |
 
 ---
 

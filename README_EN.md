@@ -297,7 +297,7 @@ Add the starter to your Spring Boot application's `pom.xml` (comes pre-packaged 
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>small-rpc-spring-boot-starter</artifactId>
-    <version>3.0.0</version>
+    <version>3.0.1</version>
 </dependency>
 
 <!-- Production cluster deployment: add distributed registry implementation on demand (choose one) -->
@@ -305,14 +305,14 @@ Add the starter to your Spring Boot application's `pom.xml` (comes pre-packaged 
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-zookeeper</artifactId>
-    <version>3.0.0</version>
+    <version>3.0.1</version>
 </dependency>
 
 <!-- 2. Redis Registry -->
 <dependency>
     <groupId>io.github.upowerman</groupId>
     <artifactId>rpc-registry-redis</artifactId>
-    <version>3.0.0</version>
+    <version>3.0.1</version>
 </dependency>
 ```
 
@@ -375,19 +375,19 @@ The project includes ready-to-run demo modules (`rpc-example-server` and `rpc-ex
 
 2. **Start Provider Instance 1** (Web: 8090, RPC: 7081):
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.0.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
      --spring.profiles.active=zookeeper --server.port=8090 --small-rpc.provider.rpc2-port=7081
    ```
 
 3. **Start Provider Instance 2** (Web: 8092, RPC: 7082):
    ```bash
-   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.0.jar \
+   java -jar rpc-examples/rpc-example-server/target/rpc-example-server-3.0.1.jar \
      --spring.profiles.active=zookeeper --server.port=8092 --small-rpc.provider.rpc2-port=7082
    ```
 
 4. **Start Consumer** (Web: 8091):
    ```bash
-   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.0.jar \
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
      --spring.profiles.active=zookeeper --server.port=8091
    ```
 
@@ -460,16 +460,22 @@ The example client ships with governance demo config (`circuit-breaker.enabled=t
 
 ### Scenario E: Rate Limiting & In-flight Cap (3.0 Governance Demo)
 
-The example client is configured with `rate-limit.qps=50` and `max-in-flight=100`.
+The example client enables `rate-limit.qps=50` and `max-in-flight=100` by default. Because `RateLimitFilter` sits upstream of `PendingRequests`, burst traffic hits the token bucket (`qps=50`) before reaching the in-flight cap, so verify the two mechanisms separately:
 
-1. **Rate limiting**: burst-load to exhaust the token bucket; some requests fail instantly (RATE_LIMITED, caught by fallback):
+1. **Rate limiting**: start the consumer with the default config and burst-load to exhaust the token bucket; excess requests fail fast (`RATE_LIMITED`, caught by fallback):
    ```bash
    for i in {1..100}; do curl -s "http://127.0.0.1:8091/rpc2/protected-hello?name=rl-$i" & done; wait
    ```
    Responses mix `hello world` with `degraded: provider unavailable` (the latter are rate-limited calls rescued by fallback).
-2. **In-flight cap**: `name=slow-...` blocks the server for 4s holding in-flight slots; requests beyond `max-in-flight` get CLIENT_BUSY immediately (no memory pile-up on the client):
+2. **In-flight cap**: to prevent `qps=50` from rejecting requests upstream before they enter `PendingRequests`, disable rate limiting and lower `max-in-flight` (e.g. `20`) via startup flags when restarting the consumer:
    ```bash
-   for i in {1..120}; do curl -s "http://127.0.0.1:8091/rpc2/protected-hello?name=slow-$i" & done; wait
+   java -jar rpc-examples/rpc-example-client/target/rpc-example-client-3.0.1.jar \
+     --small-rpc.consumer.governance.rate-limit.enabled=false \
+     --small-rpc.consumer.max-in-flight=20
+   ```
+   Then send `name=slow-...` so the server blocks 4s holding in-flight slots; requests beyond 20 immediately fail fast with CLIENT_BUSY (no bytes serialized/written, no client memory pile-up, rescued by fallback):
+   ```bash
+   for i in {1..30}; do curl -s "http://127.0.0.1:8091/rpc2/protected-hello?name=slow-$i" & done; wait
    ```
 3. **Metrics attribution**: read `RpcMetrics.snapshot()` from the consumer — `rejections()` splits by cause (circuit-open / rate-limit / concurrent-limit / client-busy), `degraded()` counts fallback rescues.
 
@@ -519,7 +525,7 @@ The example client is configured with `rate-limit.qps=50` and `max-in-flight=100
 | `small-rpc.consumer.governance.circuit-breaker.half-open-probes` | `1` | Integer | HALF_OPEN probe permits |
 | `small-rpc.consumer.governance.rate-limit.enabled` | `false` | Boolean | Rate limit switch (opt-in) |
 | `small-rpc.consumer.governance.rate-limit.qps` | `0` | Integer | Per-resource token bucket rate (per second); 0 = unlimited |
-| `small-rpc.consumer.governance.rate-limit.max-concurrent` | `0` | Integer | Per-resource concurrency cap (semaphore); 0 = unlimited. Scope is **a single @RpcReference proxy** (independent per proxy) — multiple fields of the same interface multiply the effective cap |
+| `small-rpc.consumer.governance.rate-limit.max-concurrent` | `0` | Integer | Process-wide per-resource (`service#method`) concurrency cap (semaphore); 0 = unlimited |
 
 ---
 
